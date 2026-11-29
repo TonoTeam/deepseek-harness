@@ -1,3 +1,5 @@
+import type { LlmCallConfig } from './call-config.ts'
+
 /** Process-local route pinned to a host-admitted request and its in-process delegates. */
 export interface ModelRequestContext {
   readonly requestId: string
@@ -13,6 +15,26 @@ export interface ModelRequestScope extends ModelRequestContext {
 }
 
 const scopes = new Map<string, ModelRequestScope>()
+const scopedConfigs = new WeakSet<LlmCallConfig>()
+
+/**
+ * Track whether a live request configuration belongs to a temporary routing scope.
+ * @param config - Configuration from the session's projected request header.
+ * @param scoped - Whether the call was made under a request-specific binding.
+ */
+export function markScopedModelConfig(config: LlmCallConfig, scoped: boolean): void {
+  if (scoped) scopedConfigs.add(config)
+  else scopedConfigs.delete(config)
+}
+
+/**
+ * Read a prior configuration that can seed an unbound call.
+ * @param config - Configuration from the session's projected request header.
+ * @returns The configuration if it did not originate from a live temporary scope.
+ */
+export function ordinaryModelConfig(config: LlmCallConfig | undefined): LlmCallConfig | undefined {
+  return config === undefined || scopedConfigs.has(config) ? undefined : config
+}
 
 /**
  * Read the process-local model binding.

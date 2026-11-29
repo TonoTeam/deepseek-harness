@@ -9,7 +9,7 @@ import z from '@deepseek-ai/schemastery'
 import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
-import { CONTEXT_WINDOW_EXCEEDED_CODE, modelRequestScope } from '@deepseek-ai/dsh-llm'
+import { CONTEXT_WINDOW_EXCEEDED_CODE, modelRequestScope, ordinaryModelConfig } from '@deepseek-ai/dsh-llm'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
 import { assertNever } from '@deepseek-ai/dsh-util-values'
 import type { Agent, PreStepDecision } from '@deepseek-ai/dsh-agent'
@@ -49,7 +49,7 @@ export type {
 function routedTarget(
   session: Session,
 ): Pick<LlmCallConfig, 'provider' | 'model'> | undefined {
-  const config = session.requestHeader()?.config
+  const config = ordinaryModelConfig(session.requestHeader()?.config)
   if (config === undefined || config.provider.length === 0 || config.model.length === 0) {
     return undefined
   }
@@ -63,7 +63,7 @@ function routedTarget(
  * envelope omits one. No declared cap means no reservation.
  */
 function reservedCompletionTokens(agent: Agent, defaultMaxTokens: number | undefined): number {
-  const configured = agent.session.requestHeader()?.config.maxTokens
+  const configured = ordinaryModelConfig(agent.session.requestHeader()?.config)?.maxTokens
   return configured ?? defaultMaxTokens ?? 0
 }
 
@@ -272,7 +272,7 @@ export class BasicCompactionEngine extends CompactionEngine {
     signal: AbortSignal,
   ): Promise<CompactionResult | null> {
     const scope = modelRequestScope(agent.id)
-    const target = scope ?? routedTarget(agent.session)
+    const target = scope ?? (agent.session.requestHeader() === undefined ? undefined : conversationTarget(agent))
     if (target === undefined) return null
     const policy = resolveTargetPolicy(this.config, target)
     const meter = this.ctx.tokenMeter

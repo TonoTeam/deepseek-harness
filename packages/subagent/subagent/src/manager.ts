@@ -1439,14 +1439,15 @@ export class SubagentManager {
     this.assertAdmitting(parent)
     this.authorizeLineage(parent, activation.childId, activation.parent.id)
     const parentScope = modelRequestScope(parent.id)
-    if (parentScope !== undefined && activation.kind === 'local') {
+    if (activation.kind === 'local') {
       const child = activation.handle.agent
       const childScope = modelRequestScope(child.id)
-      if (childScope?.signingKey !== parentScope.signingKey) {
-        if (child.status !== 'idle') {
-          throw new SubagentError('Child is still bound to another request.', 'UNAUTHORIZED')
+      if (childScope?.requestId !== parentScope?.requestId || childScope?.signingKey !== parentScope?.signingKey) {
+        if (child.status !== 'idle' || child.inbox.nextTurn.length || child.inbox.nextStep.length) {
+          throw new SubagentError('Child has pending work under a different model binding.', 'UNAUTHORIZED')
         }
-        setModelRequestScope(child.id, parentScope)
+        if (parentScope === undefined) clearModelRequestScope(child.id)
+        else setModelRequestScope(child.id, parentScope)
       }
     }
     this.acquireOwnership(parent, activation.childId)

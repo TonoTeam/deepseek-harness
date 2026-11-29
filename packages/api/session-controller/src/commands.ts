@@ -194,7 +194,7 @@ export class SessionCommandController {
             ? {}
             : { reasoningEffort: resolved.reasoningEffort }),
         }
-        const context = request.requestContext
+        const context = saveDefault ? undefined : request.requestContext
         const hadScope = modelRequestScope(agent.id) !== undefined
         if ((hadScope || context !== undefined)
           && (agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.length)) {
