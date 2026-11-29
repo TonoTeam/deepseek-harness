@@ -2185,14 +2185,15 @@ describe('continuable review regressions', () => {
     }
   })
 
-  it('clears a resident child model binding on a follow-up from an ordinary parent', async () => {
+  it('keeps child continuation on the ordinary route after a parent uses a temporary model', async () => {
     const releaseFirst = Promise.withResolvers<undefined>()
     const adapter = new GatedAdapter([
+      { chunks: textResponse('parent answer') },
       { chunks: textResponse('first'), gate: releaseFirst.promise },
       { chunks: textResponse('ordinary answer') },
+      { chunks: textResponse('restored answer') },
     ])
     const { ctx, parent } = await setupWith(adapter)
-    parkParent(ctx, parent)
     setModelRequestScope(parent.id, {
       provider: 'mock', model: 'bound-model', requestId: 'scope-test', signingKey: 'fixture',
       maxOutputTokens: 4096, contextWindowTokens: 131072,
@@ -2200,8 +2201,12 @@ describe('continuable review regressions', () => {
     let lock: Awaited<ReturnType<typeof holdChildLock>> | undefined
     let next: Promise<MessageId> | undefined
     try {
+      parent.followup(createUserMessage({ content: message('bound parent prompt'), source: { kind: 'user' } }))
+      await parent.whenIdle()
+      expect(parent.session.requestHeader()?.config.model).toBe('bound-model')
+      parkParent(ctx, parent)
       const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
-      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(1) })
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
       const child = ctx.agents.get(started.childId)!
       expect(modelRequestScope(child.id)).toMatchObject({ model: 'bound-model' })
       clearModelRequestScope(parent.id)
@@ -2218,9 +2223,11 @@ describe('continuable review regressions', () => {
       lock.release()
       await next
       await waitNoActivation(ctx, child.id)
-      expect(adapter.requests.map(request => request.model)).toEqual(['bound-model', 'mock'])
+      await queuePrompt(ctx, parent, child.id, message('after restore'))
+      await waitNoActivation(ctx, child.id)
+      expect(adapter.requests.map(request => request.model)).toEqual(['bound-model', 'bound-model', 'mock', 'mock'])
       const loaded = await loadStoredSession(ctx.sessionPersistence, child.id)
-      expect(userTexts(loaded.events)).toEqual(['child task', 'after idle'])
+      expect(userTexts(loaded.events)).toEqual(['child task', 'after idle', 'after restore'])
     } finally {
       clearModelRequestScope(parent.id)
       releaseFirst.resolve(undefined)

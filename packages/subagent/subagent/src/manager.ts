@@ -1273,7 +1273,7 @@ export class SubagentManager {
           return disposal.then(() => undefined, () => undefined)
         }
         if (contentHasImage(content)) {
-          await this.assertImageCapable(requireLocalActivation(activation).handle.agent, options.signal)
+          await this.assertImageCapable(requireLocalActivation(activation).handle.agent, parent, options.signal)
           if (activation.closing !== undefined) {
             await Promise.allSettled([activation.closing])
             return undefined
@@ -1404,7 +1404,7 @@ export class SubagentManager {
   ): Promise<MessageId> {
     try {
       if (contentHasImage(content)) {
-        await this.assertImageCapable(requireLocalActivation(activation).handle.agent, options.signal)
+        await this.assertImageCapable(requireLocalActivation(activation).handle.agent, parent, options.signal)
         if (activation.closing !== undefined) {
           throw new SubagentError(`subagent "${activation.childId}" is closing`, 'ACTIVATION_CLOSING')
         }
@@ -1459,12 +1459,13 @@ export class SubagentManager {
     return message.id
   }
 
-  /** Refuse image content for a child whose fixed model accepts text only. */
+  /** Refuse image content for a child whose delivery model accepts text only. */
   private async assertImageCapable(
     agent: Agent,
+    parent: Agent,
     signal: AbortSignal,
   ): Promise<void> {
-    const { provider, model } = agent.options
+    const { provider, model } = modelRequestScope(parent.id) ?? agent.options
     if (provider === undefined || model === undefined) return
     const llm = this.ctx.get('llm')
     /* v8 ignore next -- without an LLM registry, delivery defers to projection. */
