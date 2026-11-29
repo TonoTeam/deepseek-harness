@@ -618,9 +618,12 @@ describe('Web session model selection', () => {
     await ctx.fiber.dispose()
   })
 
-  it('installs a request model for one idle Session without writing the Host default', async () => {
+  it('switches a Session back to an ordinary model without saving a Host default', async () => {
     const { ctx, agent, sessionId } = await harness()
-    Object.defineProperty(agent, 'status', { value: 'idle' })
+    let status: Agent['status'] = 'idle'
+    Object.defineProperty(agent, 'status', { get: () => status })
+    const followup = vi.fn()
+    Object.assign(agent, { followup })
     const saveDefaultModelSelection = vi.fn(async () => {})
     const defaultModel = { provider: 'deepseek-official', model: 'deepseek-chat' }
     const controller = createSessionTestController(ctx, {
@@ -641,6 +644,28 @@ describe('Web session model selection', () => {
     expect(modelRequestScope(sessionId)).toMatchObject({ requestId: 'run-test', maxOutputTokens: 131072 })
     expect(currentSelection(ctx, sessionId)).toMatchObject({ model: 'deepseek-reasoner' })
     expect(ctx.agentDefaultModel.currentSelection()).toEqual(defaultModel)
+    const remote = createSessionTestRemote(ctx, { defaultModelSelection: () => defaultModel, cwd: '/tmp' })
+    const first = promptRequest({
+      sessionId, mode: 'queue', content: [{ type: 'text', text: 'bound request' }],
+    })
+    expect(await remote.prompt({ ...first, requestId: requestContext.requestId as SessionRequestId }))
+      .toMatchObject({ ok: true })
+    expect(followup).toHaveBeenCalledOnce()
+
+    status = 'running'
+    const ordinary = { sessionId, ...defaultModel }
+    await expect(controller.selectModelForSession(ordinary)).rejects.toMatchObject({
+      code: 'session/model-unavailable',
+    })
+    expect(modelRequestScope(sessionId)).toMatchObject({ requestId: 'run-test' })
+
+    status = 'idle'
+    expect(await controller.selectModelForSession(ordinary)).toMatchObject({ selected: defaultModel })
+    expect(modelRequestScope(sessionId)).toBeUndefined()
+    expect(await remote.prompt(promptRequest({
+      sessionId, mode: 'queue', content: [{ type: 'text', text: 'ordinary request' }],
+    }))).toMatchObject({ ok: true })
+    expect(followup).toHaveBeenCalledTimes(2)
     expect(saveDefaultModelSelection).not.toHaveBeenCalled()
   })
 

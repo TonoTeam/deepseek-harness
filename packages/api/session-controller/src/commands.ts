@@ -195,13 +195,19 @@ export class SessionCommandController {
             : { reasoningEffort: resolved.reasoningEffort }),
         }
         const context = request.requestContext
+        const hadScope = modelRequestScope(agent.id) !== undefined
+        if ((hadScope || context !== undefined)
+          && (agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.length)) {
+          throw new RemoteError('session/model-unavailable', 'Cannot change the model binding with pending work.', {
+            provider: request.provider, model: request.model,
+          })
+        }
         if (context !== undefined && (
           !/^[a-zA-Z0-9_-]{1,100}$/.test(context.requestId)
           || !/^[A-Za-z0-9+/]{64}$/.test(context.signingKey)
           || !Number.isSafeInteger(context.maxOutputTokens) || context.maxOutputTokens < 1
           || !Number.isSafeInteger(context.contextWindowTokens)
           || context.contextWindowTokens <= context.maxOutputTokens
-          || agent.status !== 'idle' || agent.inbox.nextTurn.length || agent.inbox.nextStep.length
         )) {
           throw new RemoteError('session/model-unavailable', 'Cannot bind a model to this request.', {
             provider: request.provider, model: request.model,
@@ -214,6 +220,8 @@ export class SessionCommandController {
             this.scopedAgents.add(agent)
             agent.ctx.effect(() => () => { clearModelRequestScope(agent.id) })
           }
+        } else if (hadScope) {
+          clearModelRequestScope(agent.id)
         }
         if (saveDefault) {
           void this.ctx.agentDefaultModel.saveSelection(selected).catch((error: unknown) => {
