@@ -8,9 +8,11 @@ import { BasicCompactionEngine } from '@deepseek-ai/dsh-compaction-basic'
 import { CompactionId, isCompactCheckpointSource, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
 import {
+  clearModelRequestScope,
   createAssistantMessage,
   createUserMessage,
   LlmAdapter,
+  setModelRequestScope,
 } from '@deepseek-ai/dsh-llm'
 import type {
   ContentBlock,
@@ -26,6 +28,7 @@ import LlmRuntime from '@deepseek-ai/dsh-llm'
 import type { ContextFormed } from '@deepseek-ai/dsh-llm'
 import TokenMeter from '@deepseek-ai/dsh-token-meter'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import { summarizeWithLlm } from '@deepseek-ai/dsh-compaction-basic/src/summarizer.ts'
 import type {
   SummarizationInput,
   SummaryResult,
@@ -239,6 +242,27 @@ function compactEvents(session: Session): SessionEvent[] {
 }
 
 describe('compactNow through the real loop', () => {
+  it('uses the ordinary model for summarization after clearing a temporary route', async () => {
+    const harness = await loopHarness()
+    const { agent, ctx } = harness
+    const config = { summarizationProvider: '', summarizationModel: '', maxTokens: 512 }
+    setModelRequestScope(agent.id, {
+      provider: MODEL, model: 'bound-model', requestId: 'scope-test', signingKey: 'fixture',
+      maxOutputTokens: 4096, contextWindowTokens: 131072,
+    })
+    try {
+      await seedHistory(harness)
+      expect(agent.session.requestHeader()?.config.model).toBe('bound-model')
+      const input = { messages: agent.session.deriveMessages() }
+      await expect(summarizeWithLlm(ctx, config, input, agent)).resolves.toMatchObject({ model: 'bound-model' })
+      clearModelRequestScope(agent.id)
+      await expect(summarizeWithLlm(ctx, config, input, agent)).resolves.toMatchObject({ model: MODEL })
+    } finally {
+      clearModelRequestScope(agent.id)
+      await ctx.fiber.dispose()
+    }
+  })
+
   it('passes logged image omissions to the summarizer without changing the original message', async () => {
     const { ctx, agent, compact } = await loopHarness()
     try {

@@ -3,7 +3,7 @@ import { Context } from '@deepseek-ai/cordis'
 import { toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-ai/dsh-compaction'
 import { createUserMessage, createSystemMessage, CONTEXT_WINDOW_EXCEEDED_CODE, LlmError, resolveRetryPolicy , createMessage } from '@deepseek-ai/dsh-llm'
 import type { ContentBlock, GenerateOptions, LlmResolvedModelInfo, ResolvedRetryPolicy, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { ToolCallId, LlmAdapter } from '@deepseek-ai/dsh-llm'
+import { ToolCallId, LlmAdapter, setModelRequestScope, clearModelRequestScope } from '@deepseek-ai/dsh-llm'
 import { defineContentToolFixture } from '@deepseek-ai/dsh-tools'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AgentLoop from '@deepseek-ai/dsh-agent-loop'
@@ -371,9 +371,13 @@ describe('token pressure after loop-admitted system prompts', () => {
 })
 
 describe('context-overflow recovery across the real loop and compaction-basic', () => {
-  it.each(['thrown', 'in-band'] as const)(
-    'force-compacts a %s overflow within the retried step',
-    async (delivery) => {
+  it.each([
+    { delivery: 'thrown', route: 'ordinary' },
+    { delivery: 'in-band', route: 'ordinary' },
+    { delivery: 'in-band', route: 'scoped' },
+  ] as const)(
+    'force-compacts a $delivery overflow within the retried step for a $route route',
+    async ({ delivery, route }) => {
       const ctx = new Context()
       const adapter = new OverflowRecoveryAdapter(delivery)
       await mountAgentLoopTestDependencies(ctx)
@@ -392,9 +396,10 @@ describe('context-overflow recovery across the real loop and compaction-basic', 
         maxOverflowRetries: 1,
       })
 
+      let scopedAgentId: string | undefined
       try {
         const { agent } = await ctx.agentLoop.createAgent(ctx, {
-          sessionId: SessionId(`overflow-${delivery}`),
+          sessionId: SessionId(`overflow-${delivery}-${route}`),
           seed: overflowHistorySeed(),
           agentOptions: {
             provider: 'unconfigured-agent-fallback',
@@ -402,11 +407,19 @@ describe('context-overflow recovery across the real loop and compaction-basic', 
           },
         })
 
+        const model = route === 'scoped' ? 'scoped-model' : 'mock'
+        if (route === 'scoped') {
+          setModelRequestScope(agent.id, {
+            provider: 'mock', model, requestId: 'overflow-test', signingKey: 'fixture',
+            maxOutputTokens: 64, contextWindowTokens: 131_072,
+          })
+          scopedAgentId = agent.id
+        }
         agent.followup(createUserMessage({ content: [{ type: 'text', text: 'continue from history' }], source: { kind: 'user' } }))
         await agent.whenIdle()
 
-        expect(adapter.conversationRequests).toHaveLength(2)
-        expect(adapter.summaryRequests).toHaveLength(1)
+        expect(adapter.conversationRequests.map(request => request.model)).toEqual([model, model])
+        expect(adapter.summaryRequests.map(request => request.model)).toEqual([model])
         const instruction = adapter.summaryRequests[0]!.messages.at(-1)?.content
           .map(block => (block.type === 'text' ? block.text : ''))
           .join('') ?? ''
@@ -446,6 +459,7 @@ describe('context-overflow recovery across the real loop and compaction-basic', 
           data: { reason: { kind: 'completed' } },
         })
       } finally {
+        if (scopedAgentId !== undefined) clearModelRequestScope(scopedAgentId)
         await ctx.fiber.dispose()
       }
     },
