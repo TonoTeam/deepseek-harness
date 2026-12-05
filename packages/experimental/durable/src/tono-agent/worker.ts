@@ -80,7 +80,13 @@ interface Start {
 const RESUME_NOTE = 'The previous attempt at this task was interrupted (the worker running it stopped). Everything above '
   + 'is preserved: your earlier messages and the tool results that were recorded. Continue the same task from where it '
   + 'stopped and finish it. Do not repeat a tool call that already succeeded.'
+const WAIT_NOTE = 'The external tool you called has returned; its result is above. Continue the task from there.'
 const LEDGER_OUTPUT_LIMIT = 4000
+
+function shown(output: unknown): string {
+  const text = JSON.stringify(output)
+  return text.length > LEDGER_OUTPUT_LIMIT ? `${text.slice(0, LEDGER_OUTPUT_LIMIT)}…` : text
+}
 
 function prompt(assignment: Assignment): string {
   const files = assignment.input.files ?? []
@@ -204,25 +210,47 @@ export class TonoWorker {
       if (await this.client.statSession(id) === undefined) continue
       const events = (await this.client.readEvents(id, 0)).events.map(event => JSON.parse(event) as SessionEvent)
       if (!events.slice(skip).some(event => event.type === 'turn/start')) continue
-      const closers = interruptedTurnClosers(events)
-      const unknown = [...events.slice(skip), ...closers].flatMap(event =>
+      // Close the open turn the way DSH closes a crashed log, but give each closed call its ledger outcome when
+      // there is one: an external tool's delivered result, or a gateway call that finished after the last flush.
+      const closers: SessionEvent[] = []
+      for (const closer of interruptedTurnClosers(events)) {
+        closers.push(closer.type === 'tool/result' ? await this.withLedgerOutcome(assignment.run_id, closer) : closer)
+      }
+      // Calls the interrupted attempt itself recorded as unknown cannot be rewritten: tell the model their outcome.
+      const unknown = events.slice(skip).flatMap(event =>
         event.type === 'tool/result' && (event.data.error?.code === TOOL_OUTCOME_UNKNOWN || event.data.error?.code === TOOL_NOT_STARTED)
           ? [event.data.message.toolCallId] : [])
       const facts: string[] = []
       for (const callId of new Set(unknown)) {
         const step = await this.client.toolStep(assignment.run_id, callId)
-        if (step === undefined || step.status === 'started') continue
-        const output = JSON.stringify(step.output)
-        const shown = output.length > LEDGER_OUTPUT_LIMIT ? `${output.slice(0, LEDGER_OUTPUT_LIMIT)}…` : output
-        facts.push(`- ${step.tool} call ${callId} did ${step.status === 'done' ? 'complete' : 'fail'}; its result: ${shown}`)
+        if (step === undefined || step.status === 'started' || step.status === 'waiting') continue
+        facts.push(`- ${step.tool} call ${callId} did ${step.status === 'done' ? 'complete' : 'fail'}; its result: ${shown(step.output)}`)
       }
+      const note = assignment.resumed_after_wait === true ? WAIT_NOTE : RESUME_NOTE
       const continuation = facts.length === 0
-        ? RESUME_NOTE
-        : `${RESUME_NOTE}\n\nThe tool calls below were reported above as interrupted, but the task ledger recorded their real outcome:\n${facts.join('\n')}`
+        ? note
+        : `${note}\n\nThe tool calls below were reported above as interrupted, but the task ledger recorded their real outcome:\n${facts.join('\n')}`
       this.ctx.logger.info(`TonoAgent run ${assignment.run_id} resumes attempt session ${id} at event ${events.length}.`)
       return { events: [...events, ...closers], base: { session: id, count: events.length }, continuation }
     }
     return undefined
+  }
+
+  /** Replace a synthetic "outcome unknown" result with the call's recorded outcome, if the ledger has one. */
+  private async withLedgerOutcome(runId: string, closer: SessionEvent<'tool/result'>): Promise<SessionEvent> {
+    const { message } = closer.data
+    const step = await this.client.toolStep(runId, message.toolCallId)
+    if (step === undefined || (step.status !== 'done' && step.status !== 'error')) return closer
+    const failed = step.status === 'error'
+    const { error: _unknown, ...data } = closer.data
+    return {
+      ...closer,
+      data: {
+        ...data,
+        message: { ...message, isError: failed, content: [{ type: 'text', text: JSON.stringify(step.output) }] },
+        ...(failed ? { error: { name: 'ToolError', code: 'TONO_AGENT_TOOL_ERROR' } } : {}),
+      },
+    }
   }
 
   private async settle(run: Active, result: Outcome): Promise<void> {
@@ -306,6 +334,14 @@ export class TonoWorker {
         // ledger has, and can be told its real outcome.
         if (run.agent !== undefined) await this.ctx.sessions.flush(run.agent.session)
         const result = await this.client.invokeTool(runId, epoch, exec.callId, tool.name, args, exec.signal)
+        if (result.suspended === true) {
+          // An external tool: the server suspended the run and released its lease. Stop this attempt without
+          // settling; once the caller delivers the result, any worker continues the run from here.
+          run.lost = true
+          run.agent?.cancel({ kind: 'hook', reason: 'TonoAgent run suspended for an external tool' })
+          this.ctx.logger.info(`TonoAgent run ${runId} suspended on ${tool.name}.`)
+          throw new HarnessError('waiting for the external tool result', 'TONO_AGENT_SUSPENDED')
+        }
         const text = JSON.stringify(result.output)
         if (!result.ok) throw new HarnessError(text, 'TONO_AGENT_TOOL_ERROR')
         return text

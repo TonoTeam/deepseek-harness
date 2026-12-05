@@ -14,6 +14,8 @@ export interface Assignment {
   readonly previous_runtime_sessions: readonly string[]
   /** Runtime session of the previous done run in this session: the conversation to continue. */
   readonly history_session?: string | null
+  /** The previous attempt suspended on an external tool whose result has arrived. */
+  readonly resumed_after_wait?: boolean
   readonly lease_ttl_secs: number
 }
 
@@ -60,7 +62,7 @@ export interface ToolStep {
   readonly call_id: string
   readonly tool: string
   readonly replay: 'safe' | 'idempotent' | 'never'
-  readonly status: 'started' | 'done' | 'error'
+  readonly status: 'started' | 'waiting' | 'done' | 'error'
   readonly output: unknown
 }
 
@@ -173,7 +175,7 @@ export class WorkerClient {
     tool: string,
     args: unknown,
     signal: AbortSignal,
-  ): Promise<{ ok: boolean; output: unknown }> {
+  ): Promise<{ ok: boolean; output: unknown; suspended?: boolean }> {
     return this.request('POST', `/internal/worker/v1/runs/${runId}/tools/${encodeURIComponent(callId)}`,
       { epoch, tool, args }, { timeoutMs: 15 * 60_000, signal })
   }
