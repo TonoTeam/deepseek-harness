@@ -1,0 +1,38 @@
+- id: sdk-app-startup
+  disabled: true
+- id: sdk-jsonrpc-server
+  disabled: true
+- id: session-log-deepseek
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
+- id: sandbox
+  disabled: true
+- id: sandbox-policy
+  disabled: true
+- id: subprocess
+  disabled: true
+- id: pty
+  disabled: true
+- id: terminal-bash
+  disabled: true
+- id: terminal-pwsh
+  disabled: true
+- id: persistent-bash
+  disabled: true
+- id: persistent-pwsh
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: sessions
+  disabled: true
+- id: session-checkpoint-policy
+  disabled: !!js process.env.DSH_DURABLE_ROLE === 'api'
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+    includeRuntimeContext: false
+    personaPrefix: 你是用户的财务运营助手。用工具实际处理本地数据，简要汇报结果。
+- insert:
+    - id: durable-file-benchmark
+      name: './entry.ts'

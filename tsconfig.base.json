@@ -171,6 +171,7 @@
       "@deepseek-ai/dsh-cua/native-client": ["./packages/experimental/cua/src/native-client.ts"],
       "@deepseek-ai/dsh-cua/protocol": ["./packages/experimental/cua/src/protocol.ts"],
       "@deepseek-ai/dsh-cua": ["./packages/experimental/cua/src/index.ts"],
+      "@deepseek-ai/dsh-durable": ["./packages/experimental/durable/src/index.ts"],
       "@deepseek-ai/dsh-timeline": ["./packages/experimental/timeline/src/index.ts"],
       "@deepseek-ai/dsh-cua/api": ["./packages/experimental/cua/src/api.ts"],
       "@deepseek-ai/dsh-cua/bridge": ["./packages/experimental/cua/src/bridge.ts"],

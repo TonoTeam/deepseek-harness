@@ -1,0 +1,45 @@
+- id: sdk-app-startup
+  disabled: true
+- id: sdk-jsonrpc-server
+  disabled: true
+- id: session-log-deepseek
+  disabled: true
+- id: plugin-package-inventory-deepseek
+  disabled: true
+- id: sandbox
+  disabled: true
+- id: sandbox-policy
+  disabled: true
+- id: subprocess
+  disabled: true
+- id: pty
+  disabled: true
+- id: terminal-bash
+  disabled: true
+- id: terminal-pwsh
+  disabled: true
+- id: persistent-bash
+  disabled: true
+- id: persistent-pwsh
+  disabled: true
+- id: tool-fs
+  disabled: true
+- id: sessions
+  disabled: true
+- id: session-checkpoint-policy
+  disabled: !!js process.env.DSH_DURABLE_ROLE === 'api'
+- id: system-prompt
+  config:
+    includeHarnessIdentity: false
+    includeRuntimeContext: false
+    personaPrefix: Summarize the meeting using the supplied transcript. Preserve confirmed decisions, owners, and action items.
+- insert:
+    - id: durable
+      name: '../src/index.ts'
+      config:
+        role: !!js process.env.DSH_DURABLE_ROLE
+        port: !!js Number(process.env.DSH_DURABLE_PORT ?? 8788)
+        databaseUrl: !!js process.env.DSH_DURABLE_DATABASE_URL
+        principals: !!js JSON.parse(process.env.DSH_DURABLE_PRINCIPALS ?? '{}')
+        provider: deepseek-official
+        model: deepseek-flash

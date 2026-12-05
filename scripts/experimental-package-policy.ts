@@ -15,6 +15,7 @@ export const EXPERIMENTAL_PACKAGE_NAME_EXCEPTIONS: Readonly<Record<string, strin
   'packages/experimental/cua-macos': '@deepseek-ai/dsh-cua-macos',
   'packages/experimental/cua-mcp': '@deepseek-ai/dsh-cua-mcp',
   'packages/experimental/cua-windows': '@deepseek-ai/dsh-cua-windows',
+  'packages/experimental/durable': '@deepseek-ai/dsh-durable',
   'packages/experimental/timeline': '@deepseek-ai/dsh-timeline',
   'packages/experimental/frame-forwarding': '@deepseek-ai/dsh-frame-forwarding',
   'packages/experimental/client-ui-office-frame-forwarding': '@deepseek-ai/dsh-client-ui-office-frame-forwarding',

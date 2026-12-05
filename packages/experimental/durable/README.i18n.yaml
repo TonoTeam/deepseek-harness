@@ -1,0 +1,46 @@
+# Bilingual-pair consistency record for README.md (docs/i18n/README.md): per heading
+# section, a hash of its English and Chinese blocks outside code blocks and generated regions.
+# After editing either side, bring the other along and re-record with:
+#   pnpm run verify-translation-pairing --write packages/experimental/durable/README.md
+/:
+  en: 1e8a6ad6182f14f1
+  zh: 096b7cc362eb325d
+/deepseek-ai-dsh-durable:
+  en: 575a2f6a3c2a628c
+  zh: afc3055f18dcea73
+/deepseek-ai-dsh-durable/summary:
+  en: 8f2dedb8eb52e598
+  zh: 04fe2b74e50f66e7
+/deepseek-ai-dsh-durable/table-of-contents:
+  en: cbfb676bb9a7a2de
+  zh: 2f14b6f2c071f9dd
+/deepseek-ai-dsh-durable/use-this-package:
+  en: 6c384529fe4ac8d7
+  zh: ac4322322a227349
+/deepseek-ai-dsh-durable/use-this-package/compare-the-file-workload:
+  en: 6c2f1b37bfbeb874
+  zh: 73e8450ff4f4da40
+/deepseek-ai-dsh-durable/understand-the-implementation:
+  en: a3590c2fbcfc33e3
+  zh: 48a2573fc3bf7162
+/deepseek-ai-dsh-durable/model-experience:
+  en: 215e7ba838619b7b
+  zh: a311da3843709f90
+/deepseek-ai-dsh-durable/model-experience/recap-prompts:
+  en: 431dd02d58f866c3
+  zh: 1a023a25ce09c446
+/deepseek-ai-dsh-durable/model-experience/recap-prompts/what-the-model-sees:
+  en: f7f591e6ffca420e
+  zh: 688e046f3f2ba3cb
+/deepseek-ai-dsh-durable/model-experience/recap-prompts/token-effect:
+  en: 4dc4423332349a84
+  zh: ae3e2f6c98e9ff6f
+/deepseek-ai-dsh-durable/model-experience/recap-prompts/kv-cache-effect:
+  en: d1e4ab633ae662b2
+  zh: b01137d9ce0fdab0
+/deepseek-ai-dsh-durable/known-limitations-and-deferred-work:
+  en: 8aafee655d783acd
+  zh: 97d7586d77b1406a
+/deepseek-ai-dsh-durable/known-limitations-and-deferred-work/dev-note:
+  en: 0233236fdb27a552
+  zh: ac19b0b9d5f65c1f
