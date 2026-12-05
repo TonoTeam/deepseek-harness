@@ -1,0 +1,276 @@
+/** A stateless DSH runtime worker for TonoAgent: leases runs, executes Turns, settles them. @module */
+import { randomUUID } from 'node:crypto'
+import { setTimeout as delay } from 'node:timers/promises'
+import type { Context } from '@deepseek-ai/cordis'
+import type { Agent } from '@deepseek-ai/dsh-agent'
+import { HarnessError } from '@deepseek-ai/dsh-error'
+import { createUserMessage, type ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { defineTool } from '@deepseek-ai/dsh-tools'
+import type { Assignment, GatewayTool, JsonSchemaObject, WorkerClient } from './client.ts'
+import type { ServerPersistence } from './persistence.ts'
+
+type PromptSections = {
+  section(section: { name: string; text: string; order: number; interpolate?: boolean }): () => void
+}
+
+export interface TonoWorkerOptions {
+  readonly workerId?: string | undefined
+  readonly runtime: string
+  readonly slots: number
+  readonly provider: string
+  readonly model: string
+  readonly reasoningEffort?: ReasoningEffortId | undefined
+}
+
+interface Outcome {
+  status: 'done' | 'failed' | 'cancelled'
+  text: string | null
+  error: string | null
+}
+
+/** Settle a Turn from its committed Session events, or `undefined` while it is unfinished. */
+function outcome(events: readonly SessionEvent[]): Outcome | undefined {
+  const end = events.findLast(event => event.type === 'turn/end')?.data.reason
+  if (end === undefined || end.kind === 'interrupted') return undefined
+  if (end.kind === 'aborted') return end.reason.kind === 'user' ? { status: 'cancelled', text: null, error: null } : undefined
+  if (end.kind === 'completed') {
+    const message = events.findLast(event => event.type === 'assistant/message')?.data.message
+    const text = message?.content.flatMap(block => block.type === 'text' ? [block.text] : []).join('')
+    if (text) return { status: 'done', text, error: null }
+    return { status: 'failed', text: null, error: 'EMPTY_RESULT' }
+  }
+  return { status: 'failed', text: null, error: end.kind === 'error' ? end.error.code : end.kind }
+}
+
+interface Active {
+  readonly assignment: Assignment
+  agent?: Agent
+  lost: boolean
+  cancelled: boolean
+}
+
+type ParameterSpec = Record<string, { type: string; description?: string; required?: true; items?: { type: string } }>
+
+/** Convert the gateway's JSON Schema object into DSH's parameter spec. */
+function parameterSpec(schema: JsonSchemaObject): ParameterSpec {
+  const required = new Set(schema.required ?? [])
+  const spec: ParameterSpec = {}
+  for (const [name, property] of Object.entries(schema.properties ?? {})) {
+    spec[name] = {
+      type: property.type,
+      ...(property.description === undefined ? {} : { description: property.description }),
+      ...(property.items === undefined ? {} : { items: { type: property.items.type } }),
+      ...(required.has(name) ? { required: true as const } : {}),
+    }
+  }
+  return spec
+}
+
+function prompt(assignment: Assignment): string {
+  const files = assignment.input.files ?? []
+  if (files.length === 0) return assignment.input.text
+  return `${assignment.input.text}\n\nAttached uploads (copy into the sandbox with load_file before reading): ${files.join(', ')}`
+}
+
+/** Leases runs from TonoAgent and runs each as one DSH Turn in an independent attempt Session. */
+export class TonoWorker {
+  readonly workerId: string
+  private readonly stop = new AbortController()
+  private readonly active = new Map<string, Active>()
+  private readonly drafts = new WeakMap<Agent, { text: string }>()
+  private readonly stopStream: () => void
+  private readonly loops: Promise<void>[]
+
+  constructor(private readonly ctx: Context, private readonly client: WorkerClient,
+    private readonly persistence: ServerPersistence, private readonly options: TonoWorkerOptions) {
+    this.workerId = options.workerId ?? `dsh-${randomUUID()}`
+    this.stopStream = ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+      const draft = this.drafts.get(agent)
+      if (draft === undefined) return
+      if (frame.type === 'start') draft.text = ''
+      if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') draft.text = (draft.text + frame.chunk.text).slice(-65536)
+    })
+    this.loops = [this.leaseLoop(), this.heartbeatLoop()]
+  }
+
+  /** Stop leasing, interrupt active runs (their leases expire and another worker resumes them). */
+  async close(): Promise<void> {
+    this.stop.abort()
+    for (const run of this.active.values()) run.agent?.cancel({ kind: 'disposed' })
+    await Promise.allSettled(this.loops)
+    this.stopStream()
+  }
+
+  private async leaseLoop(): Promise<void> {
+    const { signal } = this.stop
+    const running = new Set<Promise<void>>()
+    while (!signal.aborted) {
+      const free = this.options.slots - this.active.size
+      if (free <= 0) {
+        await Promise.race(running)
+        continue
+      }
+      let assignments: Assignment[] = []
+      try {
+        assignments = (await this.client.lease(this.workerId, this.options.runtime, free, 10_000, signal)).assignments
+      } catch (error) {
+        if (signal.aborted) break
+        this.ctx.logger.warn('TonoAgent lease failed.', error)
+        await delay(1000, undefined, { signal }).catch(() => {})
+        continue
+      }
+      for (const assignment of assignments) {
+        const state: Active = { assignment, lost: false, cancelled: false }
+        this.active.set(assignment.run_id, state)
+        const work = this.execute(state)
+          .catch((error: unknown) => { this.ctx.logger.warn(`TonoAgent run ${assignment.run_id} failed in the worker.`, error) })
+          .finally(() => {
+            this.active.delete(assignment.run_id)
+            running.delete(work)
+          })
+        running.add(work)
+      }
+    }
+    await Promise.allSettled(running)
+  }
+
+  private async heartbeatLoop(): Promise<void> {
+    const { signal } = this.stop
+    while (!signal.aborted) {
+      await delay(5000, undefined, { signal }).catch(() => {})
+      if (signal.aborted || this.active.size === 0) continue
+      const runs = [...this.active.values()].map(run => ({ run_id: run.assignment.run_id, epoch: run.assignment.epoch }))
+      try {
+        const { lost, cancel } = await this.client.heartbeat(this.workerId, runs)
+        for (const id of lost) {
+          const run = this.active.get(id)
+          if (run === undefined) continue
+          run.lost = true
+          run.agent?.cancel({ kind: 'hook', reason: 'TonoAgent lease lost' })
+        }
+        for (const id of cancel) {
+          const run = this.active.get(id)
+          if (run === undefined || run.cancelled) continue
+          run.cancelled = true
+          run.agent?.cancel({ kind: 'user' })
+        }
+      } catch (error) {
+        this.ctx.logger.warn('TonoAgent heartbeat failed.', error)
+      }
+    }
+  }
+
+  private async readOutcome(id: string): Promise<Outcome | undefined> {
+    if (await this.client.statSession(id) === undefined) return undefined
+    const { events } = await this.client.readEvents(id, 0)
+    return outcome(events.map(event => JSON.parse(event) as SessionEvent))
+  }
+
+  private async settle(run: Active, result: Outcome): Promise<void> {
+    const { run_id: id, epoch } = run.assignment
+    await this.client.finish(id, epoch, result.status, result.text === null ? null : { text: result.text }, result.error)
+  }
+
+  private async execute(run: Active): Promise<void> {
+    const { assignment } = run
+    // A previous attempt may have committed its Turn before the lease was lost: deliver that result.
+    for (const id of [...assignment.previous_runtime_sessions].reverse()) {
+      const previous = await this.readOutcome(id)
+      if (previous !== undefined) return this.settle(run, previous)
+    }
+    const sessionId = SessionId(`tono-${assignment.run_id}-${assignment.attempt}`)
+    const unbind = this.persistence.bind(sessionId, { runId: assignment.run_id, epoch: assignment.epoch })
+    const runSignal = new AbortController()
+    const signal = AbortSignal.any([this.stop.signal, runSignal.signal])
+    try {
+      const handle = await this.ctx.agents.create({
+        sessionId,
+        agentOptions: {
+          provider: this.options.provider,
+          model: assignment.snapshot.model ?? this.options.model,
+          ...(this.options.reasoningEffort === undefined ? {} : { reasoningEffort: this.options.reasoningEffort }),
+        },
+        signal,
+        setup: (agentCtx) => { this.compose(agentCtx, run) },
+      })
+      try {
+        run.agent = handle.agent
+        if (run.cancelled) handle.agent.cancel({ kind: 'user' })
+        await this.turn(run, handle.agent)
+      } finally {
+        await handle.dispose()
+      }
+      if (run.lost || this.stop.signal.aborted) return
+      const settled = await this.readOutcome(sessionId)
+      await this.settle(run, settled ?? { status: 'failed', text: null, error: 'INTERRUPTED' })
+    } catch (error) {
+      if (run.lost || this.stop.signal.aborted) return
+      const code = error instanceof HarnessError ? error.code : 'WORKER_ERROR'
+      this.ctx.logger.warn(`TonoAgent run ${assignment.run_id} raised.`, error)
+      await this.settle(run, { status: 'failed', text: null, error: code })
+    } finally {
+      runSignal.abort()
+      unbind()
+    }
+  }
+
+  /** Restrict the Agent to the run's runtime tools, add gateway proxies and the preset persona. */
+  private compose(agentCtx: Context, run: Active): void {
+    const { snapshot } = run.assignment
+    agentCtx.tools.restrict({ allow: [...snapshot.runtime_tools] })
+    for (const tool of snapshot.gateway_tools) this.registerGateway(agentCtx, run, tool)
+    if (snapshot.persona.trim() !== '') {
+      const prompts = (agentCtx as unknown as { systemPrompt?: PromptSections }).systemPrompt
+      if (prompts === undefined) throw new Error('dsh-system-prompt is required for preset personas')
+      agentCtx.effect(() => prompts.section({ name: 'tono-agent:persona', text: snapshot.persona, order: 5, interpolate: false }))
+    }
+  }
+
+  private registerGateway(agentCtx: Context, run: Active, tool: GatewayTool): void {
+    const { run_id: runId, epoch } = run.assignment
+    agentCtx.effect(() => agentCtx.tools.register(defineTool({
+      name: tool.name,
+      description: tool.description,
+      parameters: parameterSpec(tool.parameters) as never,
+      output: { schema: { type: 'string' }, render: (_args: object, text: string) => [{ type: 'text' as const, text }] },
+      execute: async (args: unknown, exec) => {
+        const result = await this.client.invokeTool(runId, epoch, exec.callId, tool.name, args, exec.signal)
+        const text = JSON.stringify(result.output)
+        if (!result.ok) throw new HarnessError(text, 'TONO_AGENT_TOOL_ERROR')
+        return text
+      },
+    })))
+  }
+
+  private async turn(run: Active, agent: Agent): Promise<void> {
+    const { assignment } = run
+    const draft = { text: '' }
+    let published = ''
+    this.drafts.set(agent, draft)
+    const watching = new AbortController()
+    const publishing = (async () => {
+      while (!watching.signal.aborted) {
+        if (draft.text !== published) {
+          const current = draft.text
+          try {
+            await this.client.draft(assignment.run_id, assignment.epoch, assignment.attempt, current)
+            published = current
+          } catch (error) {
+            this.ctx.logger.debug('TonoAgent draft publish failed.', error)
+          }
+        }
+        await delay(250, undefined, { signal: watching.signal }).catch(() => {})
+      }
+    })()
+    try {
+      agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt(assignment) }], source: { kind: 'user' } }))
+      await agent.whenIdle()
+      await this.ctx.sessions.flush(agent.session)
+    } finally {
+      watching.abort()
+      await publishing
+      this.drafts.delete(agent)
+    }
+  }
+}

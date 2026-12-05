@@ -1,0 +1,156 @@
+/** HTTP client for the TonoAgent internal worker protocol (`/internal/worker/v1`). @module */
+import { setTimeout as delay } from 'node:timers/promises'
+
+/** A run leased to this worker. Mirrors the server's `Assignment`. */
+export interface Assignment {
+  readonly run_id: string
+  readonly epoch: number
+  readonly attempt: number
+  readonly tenant: string
+  readonly account: string
+  readonly session_id: string
+  readonly input: { readonly text: string; readonly files?: readonly string[] }
+  readonly snapshot: Snapshot
+  readonly previous_runtime_sessions: readonly string[]
+  readonly lease_ttl_secs: number
+}
+
+/** The resolved preset a run executes with. */
+export interface Snapshot {
+  readonly preset: string
+  readonly persona: string
+  readonly model: string | null
+  readonly runtime_tools: readonly string[]
+  readonly gateway_tools: readonly GatewayTool[]
+}
+
+/** A tool executed by the server on the worker's behalf. */
+export interface GatewayTool {
+  readonly name: string
+  readonly description: string
+  readonly parameters: JsonSchemaObject
+  readonly replay: 'safe' | 'idempotent' | 'never'
+}
+
+/** The subset of JSON Schema the gateway catalog uses. */
+export interface JsonSchemaObject {
+  readonly type: 'object'
+  readonly properties?: Readonly<Record<string, { type: string; description?: string; items?: { type: string } }>>
+  readonly required?: readonly string[]
+}
+
+/** A non-2xx response from the server. */
+export class WorkerApiError extends Error {
+  constructor(readonly status: number, readonly code: string, message: string) {
+    super(message)
+    this.name = 'WorkerApiError'
+  }
+}
+
+/** Thin JSON client; retries transport failures only for calls that are safe to repeat. */
+export class WorkerClient {
+  constructor(private readonly base: string, private readonly token: string) {}
+
+  private async request<T>(
+    method: string,
+    path: string,
+    body?: unknown,
+    options: { retry?: boolean; timeoutMs?: number; signal?: AbortSignal } = {},
+  ): Promise<T> {
+    const attempts = options.retry === true ? 4 : 1
+    let lastError: unknown
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt > 0) await delay(200 * 2 ** attempt)
+      let response: Response
+      try {
+        const signals = [AbortSignal.timeout(options.timeoutMs ?? 30_000)]
+        if (options.signal !== undefined) signals.push(options.signal)
+        response = await fetch(this.base + path, {
+          method,
+          headers: { authorization: `Bearer ${this.token}`, ...(body === undefined ? {} : { 'content-type': 'application/json' }) },
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+          signal: AbortSignal.any(signals),
+        })
+      } catch (error) {
+        lastError = error
+        if (options.signal?.aborted === true) throw error
+        continue
+      }
+      const text = await response.text()
+      if (!response.ok) {
+        let code = 'http_error'
+        let message = text
+        try {
+          const parsed = JSON.parse(text) as { error?: { code?: string; message?: string } }
+          code = parsed.error?.code ?? code
+          message = parsed.error?.message ?? message
+        } catch {}
+        const error = new WorkerApiError(response.status, code, `${method} ${path}: ${response.status} ${message}`)
+        if (response.status >= 500 && attempt + 1 < attempts) {
+          lastError = error
+          continue
+        }
+        throw error
+      }
+      return (text === '' ? undefined : JSON.parse(text)) as T
+    }
+    throw lastError
+  }
+
+  /** Long-poll for up to `slots` runs. */
+  lease(workerId: string, runtime: string, slots: number, waitMs: number, signal: AbortSignal): Promise<{ assignments: Assignment[] }> {
+    return this.request('POST', '/internal/worker/v1/lease', { worker_id: workerId, runtime, slots, wait_ms: waitMs },
+      { retry: true, timeoutMs: waitMs + 30_000, signal })
+  }
+
+  heartbeat(workerId: string, runs: { run_id: string; epoch: number }[]): Promise<{ lost: string[]; cancel: string[] }> {
+    return this.request('POST', '/internal/worker/v1/heartbeat', { worker_id: workerId, runs }, { retry: true })
+  }
+
+  createSession(runId: string, epoch: number, id: string, header: string): Promise<void> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/sessions`, { epoch, id, header })
+  }
+
+  async statSession(id: string): Promise<{ header: string; cursor: number; run_id: string } | undefined> {
+    try {
+      return await this.request('GET', `/internal/worker/v1/sessions/${encodeURIComponent(id)}`, undefined, { retry: true })
+    } catch (error) {
+      if (error instanceof WorkerApiError && error.status === 404) return undefined
+      throw error
+    }
+  }
+
+  readEvents(id: string, offset: number, limit?: number): Promise<{ events: string[] }> {
+    const query = `offset=${offset}${limit === undefined ? '' : `&limit=${limit}`}`
+    return this.request('GET', `/internal/worker/v1/sessions/${encodeURIComponent(id)}/events?${query}`, undefined, { retry: true })
+  }
+
+  appendEvents(runId: string, epoch: number, id: string, firstSeq: number, events: string[]): Promise<void> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/sessions/${encodeURIComponent(id)}/events`,
+      { epoch, first_seq: firstSeq, events })
+  }
+
+  draft(runId: string, epoch: number, attempt: number, text: string): Promise<void> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/draft`, { epoch, attempt, text })
+  }
+
+  emit(runId: string, epoch: number, type: string, data: unknown): Promise<unknown> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/events`, { epoch, type, data })
+  }
+
+  invokeTool(
+    runId: string,
+    epoch: number,
+    callId: string,
+    tool: string,
+    args: unknown,
+    signal: AbortSignal,
+  ): Promise<{ ok: boolean; output: unknown }> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/tools/${encodeURIComponent(callId)}`,
+      { epoch, tool, args }, { timeoutMs: 15 * 60_000, signal })
+  }
+
+  finish(runId: string, epoch: number, status: 'done' | 'failed' | 'cancelled', result: unknown, error: string | null): Promise<unknown> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/finish`, { epoch, status, result, error }, { retry: true })
+  }
+}
