@@ -27,6 +27,8 @@ interface Outcome {
   status: 'done' | 'failed' | 'cancelled'
   text: string | null
   error: string | null
+  /** The runtime session whose committed Turn this is; the next run in the conversation starts from it. */
+  session?: string
 }
 
 /** Settle a Turn from its committed Session events, or `undefined` while it is unfinished. */
@@ -161,22 +163,35 @@ export class TonoWorker {
     }
   }
 
-  private async readOutcome(id: string): Promise<Outcome | undefined> {
+  /** Read a run's outcome from one of its runtime sessions, ignoring the `skip` events seeded from history. */
+  private async readOutcome(id: string, skip: number): Promise<Outcome | undefined> {
     if (await this.client.statSession(id) === undefined) return undefined
+    const { events } = await this.client.readEvents(id, skip)
+    const result = outcome(events.map(event => JSON.parse(event) as SessionEvent))
+    return result === undefined ? undefined : { ...result, session: id }
+  }
+
+  /** The conversation so far: every event of the runtime session that produced the previous done run. */
+  private async readHistory(id: string | null | undefined): Promise<SessionEvent[]> {
+    if (!id) return []
     const { events } = await this.client.readEvents(id, 0)
-    return outcome(events.map(event => JSON.parse(event) as SessionEvent))
+    return events.map(event => JSON.parse(event) as SessionEvent)
   }
 
   private async settle(run: Active, result: Outcome): Promise<void> {
     const { run_id: id, epoch } = run.assignment
-    await this.client.finish(id, epoch, result.status, result.text === null ? null : { text: result.text }, result.error)
+    const body = result.text === null ? null : { text: result.text }
+    await this.client.finish(id, epoch, result.status, body, result.error, result.session ?? null)
   }
 
   private async execute(run: Active): Promise<void> {
     const { assignment } = run
+    // The history session belongs to a done run, so it no longer changes: every attempt of this run starts
+    // from the same seed, and only events after it belong to this run.
+    const seed = await this.readHistory(assignment.history_session)
     // A previous attempt may have committed its Turn before the lease was lost: deliver that result.
     for (const id of [...assignment.previous_runtime_sessions].reverse()) {
-      const previous = await this.readOutcome(id)
+      const previous = await this.readOutcome(id, seed.length)
       if (previous !== undefined) return this.settle(run, previous)
     }
     const sessionId = SessionId(`tono-${assignment.run_id}-${assignment.attempt}`)
@@ -186,6 +201,7 @@ export class TonoWorker {
     try {
       const handle = await this.ctx.agents.create({
         sessionId,
+        ...(seed.length > 0 ? { seed } : {}),
         agentOptions: {
           provider: this.options.provider,
           model: assignment.snapshot.model ?? this.options.model,
@@ -202,7 +218,7 @@ export class TonoWorker {
         await handle.dispose()
       }
       if (run.lost || this.stop.signal.aborted) return
-      const settled = await this.readOutcome(sessionId)
+      const settled = await this.readOutcome(sessionId, seed.length)
       await this.settle(run, settled ?? { status: 'failed', text: null, error: 'INTERRUPTED' })
     } catch (error) {
       if (run.lost || this.stop.signal.aborted) return

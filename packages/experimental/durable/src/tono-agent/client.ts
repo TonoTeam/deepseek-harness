@@ -12,6 +12,8 @@ export interface Assignment {
   readonly input: { readonly text: string; readonly files?: readonly string[] }
   readonly snapshot: Snapshot
   readonly previous_runtime_sessions: readonly string[]
+  /** Runtime session of the previous done run in this session: the conversation to continue. */
+  readonly history_session?: string | null
   readonly lease_ttl_secs: number
 }
 
@@ -150,7 +152,15 @@ export class WorkerClient {
       { epoch, tool, args }, { timeoutMs: 15 * 60_000, signal })
   }
 
-  finish(runId: string, epoch: number, status: 'done' | 'failed' | 'cancelled', result: unknown, error: string | null): Promise<unknown> {
-    return this.request('POST', `/internal/worker/v1/runs/${runId}/finish`, { epoch, status, result, error }, { retry: true })
+  finish(
+    runId: string,
+    epoch: number,
+    status: 'done' | 'failed' | 'cancelled',
+    result: unknown,
+    error: string | null,
+    runtimeSession: string | null,
+  ): Promise<unknown> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/finish`,
+      { epoch, status, result, error, runtime_session: runtimeSession }, { retry: true })
   }
 }
