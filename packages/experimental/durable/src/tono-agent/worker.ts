@@ -5,9 +5,9 @@ import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import { createUserMessage, type ReasoningEffortId } from '@deepseek-ai/dsh-llm'
-import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, interruptedTurnClosers, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { Assignment, GatewayTool, JsonSchemaObject, WorkerClient } from './client.ts'
+import type { Assignment, GatewayTool, JsonSchemaObject, SeedRef, WorkerClient } from './client.ts'
 import type { ServerPersistence } from './persistence.ts'
 
 type PromptSections = {
@@ -68,6 +68,19 @@ function parameterSpec(schema: JsonSchemaObject): ParameterSpec {
   }
   return spec
 }
+
+/** What a new attempt Session starts from: the conversation so far, or an interrupted attempt to resume. */
+interface Start {
+  readonly events: SessionEvent[]
+  readonly base?: SeedRef | undefined
+  /** Set when resuming: the message that continues the interrupted turn instead of the run's input. */
+  readonly continuation?: string | undefined
+}
+
+const RESUME_NOTE = 'The previous attempt at this task was interrupted (the worker running it stopped). Everything above '
+  + 'is preserved: your earlier messages and the tool results that were recorded. Continue the same task from where it '
+  + 'stopped and finish it. Do not repeat a tool call that already succeeded.'
+const LEDGER_OUTPUT_LIMIT = 4000
 
 function prompt(assignment: Assignment): string {
   const files = assignment.input.files ?? []
@@ -178,6 +191,40 @@ export class TonoWorker {
     return events.map(event => JSON.parse(event) as SessionEvent)
   }
 
+  /**
+   * L2 resume: the latest earlier attempt that got past the conversation history (`skip` events) is continued
+   * instead of rerun. Its committed model steps and tool results are kept, its open turn is closed the way DSH
+   * closes a crashed log, and the next message tells the model the true outcome of every interrupted tool call
+   * that the run's ledger knows, so a side effect that did happen is not repeated. The server only lets the run
+   * get here when no side-effect call has an unknown outcome.
+   */
+  private async resumable(run: Active, skip: number): Promise<Start | undefined> {
+    const { assignment } = run
+    for (const id of [...assignment.previous_runtime_sessions].reverse()) {
+      if (await this.client.statSession(id) === undefined) continue
+      const events = (await this.client.readEvents(id, 0)).events.map(event => JSON.parse(event) as SessionEvent)
+      if (!events.slice(skip).some(event => event.type === 'turn/start')) continue
+      const closers = interruptedTurnClosers(events)
+      const unknown = [...events.slice(skip), ...closers].flatMap(event =>
+        event.type === 'tool/result' && (event.data.error?.code === TOOL_OUTCOME_UNKNOWN || event.data.error?.code === TOOL_NOT_STARTED)
+          ? [event.data.message.toolCallId] : [])
+      const facts: string[] = []
+      for (const callId of new Set(unknown)) {
+        const step = await this.client.toolStep(assignment.run_id, callId)
+        if (step === undefined || step.status === 'started') continue
+        const output = JSON.stringify(step.output)
+        const shown = output.length > LEDGER_OUTPUT_LIMIT ? `${output.slice(0, LEDGER_OUTPUT_LIMIT)}…` : output
+        facts.push(`- ${step.tool} call ${callId} did ${step.status === 'done' ? 'complete' : 'fail'}; its result: ${shown}`)
+      }
+      const continuation = facts.length === 0
+        ? RESUME_NOTE
+        : `${RESUME_NOTE}\n\nThe tool calls below were reported above as interrupted, but the task ledger recorded their real outcome:\n${facts.join('\n')}`
+      this.ctx.logger.info(`TonoAgent run ${assignment.run_id} resumes attempt session ${id} at event ${events.length}.`)
+      return { events: [...events, ...closers], base: { session: id, count: events.length }, continuation }
+    }
+    return undefined
+  }
+
   private async settle(run: Active, result: Outcome): Promise<void> {
     const { run_id: id, epoch } = run.assignment
     const body = result.text === null ? null : { text: result.text }
@@ -194,14 +241,18 @@ export class TonoWorker {
       const previous = await this.readOutcome(id, seed.length)
       if (previous !== undefined) return this.settle(run, previous)
     }
+    const start: Start = await this.resumable(run, seed.length) ?? {
+      events: seed,
+      base: assignment.history_session ? { session: assignment.history_session, count: seed.length } : undefined,
+    }
     const sessionId = SessionId(`tono-${assignment.run_id}-${assignment.attempt}`)
-    const unbind = this.persistence.bind(sessionId, { runId: assignment.run_id, epoch: assignment.epoch })
+    const unbind = this.persistence.bind(sessionId, { runId: assignment.run_id, epoch: assignment.epoch, seed: start.base })
     const runSignal = new AbortController()
     const signal = AbortSignal.any([this.stop.signal, runSignal.signal])
     try {
       const handle = await this.ctx.agents.create({
         sessionId,
-        ...(seed.length > 0 ? { seed } : {}),
+        ...(start.events.length > 0 ? { seed: start.events } : {}),
         agentOptions: {
           provider: this.options.provider,
           model: assignment.snapshot.model ?? this.options.model,
@@ -213,12 +264,12 @@ export class TonoWorker {
       try {
         run.agent = handle.agent
         if (run.cancelled) handle.agent.cancel({ kind: 'user' })
-        await this.turn(run, handle.agent)
+        await this.turn(run, handle.agent, start.continuation ?? prompt(assignment))
       } finally {
         await handle.dispose()
       }
       if (run.lost || this.stop.signal.aborted) return
-      const settled = await this.readOutcome(sessionId, seed.length)
+      const settled = await this.readOutcome(sessionId, start.events.length)
       await this.settle(run, settled ?? { status: 'failed', text: null, error: 'INTERRUPTED' })
     } catch (error) {
       if (run.lost || this.stop.signal.aborted) return
@@ -251,6 +302,9 @@ export class TonoWorker {
       parameters: parameterSpec(tool.parameters) as never,
       output: { schema: { type: 'string' }, render: (_args: object, text: string) => [{ type: 'text' as const, text }] },
       execute: async (args: unknown, exec) => {
+        // Make the call itself durable before its effect: a resumed attempt then always sees every call the
+        // ledger has, and can be told its real outcome.
+        if (run.agent !== undefined) await this.ctx.sessions.flush(run.agent.session)
         const result = await this.client.invokeTool(runId, epoch, exec.callId, tool.name, args, exec.signal)
         const text = JSON.stringify(result.output)
         if (!result.ok) throw new HarnessError(text, 'TONO_AGENT_TOOL_ERROR')
@@ -259,7 +313,7 @@ export class TonoWorker {
     })))
   }
 
-  private async turn(run: Active, agent: Agent): Promise<void> {
+  private async turn(run: Active, agent: Agent, text: string): Promise<void> {
     const { assignment } = run
     const draft = { text: '' }
     let published = ''
@@ -280,7 +334,7 @@ export class TonoWorker {
       }
     })()
     try {
-      agent.followup(createUserMessage({ content: [{ type: 'text', text: prompt(assignment) }], source: { kind: 'user' } }))
+      agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
       await agent.whenIdle()
       await this.ctx.sessions.flush(agent.session)
     } finally {

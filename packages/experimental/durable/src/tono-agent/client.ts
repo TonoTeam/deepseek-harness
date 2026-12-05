@@ -49,6 +49,21 @@ export class WorkerApiError extends Error {
   }
 }
 
+/** A runtime session prefix shared with another session of the same conversation. */
+export interface SeedRef {
+  readonly session: string
+  readonly count: number
+}
+
+/** A gateway tool call as recorded in the run's ledger. */
+export interface ToolStep {
+  readonly call_id: string
+  readonly tool: string
+  readonly replay: 'safe' | 'idempotent' | 'never'
+  readonly status: 'started' | 'done' | 'error'
+  readonly output: unknown
+}
+
 /** Thin JSON client; retries transport failures only for calls that are safe to repeat. */
 export class WorkerClient {
   constructor(private readonly base: string, private readonly token: string) {}
@@ -101,7 +116,7 @@ export class WorkerClient {
 
   /** Long-poll for up to `slots` runs. */
   lease(workerId: string, runtime: string, slots: number, waitMs: number, signal: AbortSignal): Promise<{ assignments: Assignment[] }> {
-    return this.request('POST', '/internal/worker/v1/lease', { worker_id: workerId, runtime, slots, wait_ms: waitMs },
+    return this.request('POST', '/internal/worker/v1/lease', { worker_id: workerId, runtime, slots, wait_ms: waitMs, resume: true },
       { retry: true, timeoutMs: waitMs + 30_000, signal })
   }
 
@@ -109,8 +124,19 @@ export class WorkerClient {
     return this.request('POST', '/internal/worker/v1/heartbeat', { worker_id: workerId, runs }, { retry: true })
   }
 
-  createSession(runId: string, epoch: number, id: string, header: string): Promise<void> {
-    return this.request('POST', `/internal/worker/v1/runs/${runId}/sessions`, { epoch, id, header })
+  /** Create a runtime session; with `seed`, its first `seed.count` events are shared with `seed.session`. */
+  createSession(runId: string, epoch: number, id: string, header: string, seed?: SeedRef): Promise<void> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/sessions`, { epoch, id, header, ...(seed === undefined ? {} : { seed }) })
+  }
+
+  /** Read this run's ledger entry for one tool call without executing anything. */
+  async toolStep(runId: string, callId: string): Promise<ToolStep | undefined> {
+    try {
+      return await this.request('GET', `/internal/worker/v1/runs/${runId}/tools/${encodeURIComponent(callId)}`, undefined, { retry: true })
+    } catch (error) {
+      if (error instanceof WorkerApiError && error.status === 404) return undefined
+      throw error
+    }
   }
 
   async statSession(id: string): Promise<{ header: string; cursor: number; run_id: string } | undefined> {
