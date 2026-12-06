@@ -82,6 +82,8 @@ const RESUME_NOTE = 'The previous attempt at this task was interrupted (the work
   + 'stopped and finish it. Do not repeat a tool call that already succeeded.'
 const WAIT_NOTE = 'The external tool you called has returned; its result is above. Continue the task from there.'
 const LEDGER_OUTPUT_LIMIT = 4000
+/** Longest streaming draft sent to the server, in characters (the final result is not limited by this). */
+const DRAFT_LIMIT = 262_144
 
 function shown(output: unknown): string {
   const text = JSON.stringify(output)
@@ -110,7 +112,10 @@ export class TonoWorker {
       const draft = this.drafts.get(agent)
       if (draft === undefined) return
       if (frame.type === 'start') draft.text = ''
-      if (frame.type === 'chunk' && frame.chunk.type === 'text-delta') draft.text = (draft.text + frame.chunk.text).slice(-65536)
+      // Keep the beginning: clients render a streaming draft from its start (the server keeps the same prefix).
+      if (frame.type === 'chunk' && frame.chunk.type === 'text-delta' && draft.text.length < DRAFT_LIMIT) {
+        draft.text = (draft.text + frame.chunk.text).slice(0, DRAFT_LIMIT)
+      }
     })
     this.loops = [this.leaseLoop(), this.heartbeatLoop()]
   }
