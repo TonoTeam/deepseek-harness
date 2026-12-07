@@ -1,10 +1,13 @@
 /** A stateless DSH runtime worker for TonoAgent: leases runs, executes Turns, settles them. @module */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
+import { chmod, mkdir, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import { dirname } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
+import type { AttachmentStore, ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import { HarnessError } from '@deepseek-ai/dsh-error'
-import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, ReasoningEffortId, type ImageBlock, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, interruptedTurnClosers, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
@@ -12,6 +15,9 @@ import {
   type WorkerClient,
 } from './client.ts'
 import type { ServerPersistence } from './persistence.ts'
+
+/** The content of one user message the worker sends. */
+type UserContent = UserMessage['content']
 
 type PromptSections = {
   section(section: { name: string; text: string; order: number; interpolate?: boolean }): () => void
@@ -82,9 +88,10 @@ function transcript(events: readonly SessionEvent[]): TranscriptItem[] {
       const message = event.data
       if (message.source.kind !== 'user') continue
       const text = blockText(message.content, 'text')
+      const images = imageRefs(message.content).map(ref => ({ media_type: ref.mediaType, width: ref.width, height: ref.height }))
       // Resume notes are the worker's own, not the user's.
       if (text === '' || text.startsWith(RESUME_NOTE) || text.startsWith(WAIT_NOTE)) continue
-      items.push({ role: 'user', at, text })
+      items.push({ role: 'user', at, text, ...(images.length === 0 ? {} : { images }) })
     } else if (event.type === 'assistant/message') {
       const { content } = event.data.message
       const calls = content.flatMap(block => block.type === 'tool-call'
@@ -158,10 +165,49 @@ function shown(output: unknown): string {
   return text.length > LEDGER_OUTPUT_LIMIT ? `${text.slice(0, LEDGER_OUTPUT_LIMIT)}…` : text
 }
 
+/** The image references in a list of content blocks. */
+function imageRefs(content: readonly { type: string }[]): ImageAttachmentRef[] {
+  return content.flatMap(block => block.type === 'image' ? [(block as ImageBlock).attachment] : [])
+}
+
+/** Every image a conversation's events refer to (user messages and tool results alike), each once. */
+function eventImages(events: readonly SessionEvent[]): ImageAttachmentRef[] {
+  const found = new Map<string, ImageAttachmentRef>()
+  const visit = (value: unknown): void => {
+    if (Array.isArray(value)) {
+      for (const item of value) visit(item)
+    } else if (value !== null && typeof value === 'object') {
+      const record = value as Record<string, unknown>
+      const attachment = record.attachment as ImageAttachmentRef | undefined
+      if (record.type === 'image' && typeof attachment?.attachmentId === 'string') found.set(String(attachment.attachmentId), attachment)
+      else for (const item of Object.values(record)) visit(item)
+    }
+  }
+  visit(events)
+  return [...found.values()]
+}
+
+/** The image type of `data` from its signature, or the type the upload declared. */
+function sniffImage(data: Uint8Array, declared: string): ImageMediaType {
+  const starts = (...bytes: number[]) => bytes.every((byte, i) => data[i] === byte)
+  if (starts(0x89, 0x50, 0x4e, 0x47)) return 'image/png'
+  if (starts(0xff, 0xd8, 0xff)) return 'image/jpeg'
+  if (starts(0x47, 0x49, 0x46, 0x38)) return 'image/gif'
+  if (starts(0x52, 0x49, 0x46, 0x46) && data[8] === 0x57 && data[9] === 0x45 && data[10] === 0x42 && data[11] === 0x50) return 'image/webp'
+  return (declared.split(';')[0] ?? '').trim().toLowerCase() as ImageMediaType
+}
+
 function prompt(assignment: Assignment): string {
   const files = assignment.input.files ?? []
   if (files.length === 0) return assignment.input.text
   return `${assignment.input.text}\n\nAttached uploads (copy into the sandbox with load_file before reading): ${files.join(', ')}`
+}
+
+/** The sha256 hex of a normalized image (its attachment id is `sha256:<hex>`). */
+function sha256Of(ref: ImageAttachmentRef): string {
+  const match = /^sha256:([a-f0-9]{64})$/.exec(String(ref.attachmentId))
+  if (match?.[1] === undefined) throw new HarnessError(`unexpected attachment id ${String(ref.attachmentId)}`, 'TONO_AGENT_ATTACHMENT_ID')
+  return match[1]
 }
 
 /** Leases runs from TonoAgent and runs each as one DSH Turn in an independent attempt Session. */
@@ -433,6 +479,12 @@ export class TonoWorker {
       events: seed,
       base: assignment.history_session ? { session: assignment.history_session, count: seed.length } : undefined,
     }
+    // Images the conversation already showed the model must be in this worker's store before the agent replays them.
+    await this.restoreImages(assignment.run_id, start.events)
+    // A fresh turn shows the run's images with its text; a resumed one already has them in its events.
+    const first: UserContent = start.continuation === undefined
+      ? [{ type: 'text', text: prompt(assignment) }, ...await this.admitImages(run)]
+      : [{ type: 'text', text: start.continuation }]
     const sessionId = SessionId(`tono-${assignment.run_id}-${assignment.attempt}`)
     // The agent's own effort wins over the worker's default.
     const effort = assignment.snapshot.reasoning_effort === undefined
@@ -456,8 +508,8 @@ export class TonoWorker {
       try {
         run.agent = handle.agent
         if (run.cancelled) handle.agent.cancel({ kind: 'user' })
-        // The texts of the next turns; none after a finish was refused for pending input, which is taken next.
-        let texts: readonly string[] = [start.continuation ?? prompt(assignment)]
+        // The messages of the next turns; none after a finish was refused for pending input, which is taken next.
+        let texts: readonly UserContent[] = [first]
         for (;;) {
           if (texts.length > 0) await this.turn(run, handle.agent, texts)
           if (run.lost || this.stop.signal.aborted) return
@@ -467,7 +519,7 @@ export class TonoWorker {
           if (result.status === 'done' && !run.cancelled) {
             const { inputs } = await this.client.takeInputs(assignment.run_id, assignment.epoch, true)
             if (inputs.length > 0) {
-              texts = inputs.map(input => input.text)
+              texts = inputs.map(input => [{ type: 'text', text: input.text }])
               continue
             }
           }
@@ -536,7 +588,56 @@ export class TonoWorker {
     })))
   }
 
-  private async turn(run: Active, agent: Agent, texts: readonly string[]): Promise<void> {
+  /** The runtime's attachment store (`dsh-attachment-local` in the worker profile; the plugin injects it). */
+  private get attachments(): AttachmentStore {
+    return (this.ctx as unknown as { attachments: AttachmentStore }).attachments
+  }
+
+  /**
+   * Admit the run's uploaded images into the runtime's store (it validates and normalizes them) and keep each
+   * normalized object on the server, so that any worker can replay this conversation's images later.
+   */
+  private async admitImages(run: Active): Promise<ImageBlock[]> {
+    const { run_id: runId, epoch, input } = run.assignment
+    const blocks: ImageBlock[] = []
+    for (const upload of input.images ?? []) {
+      const { data, contentType } = await this.client.readUpload(runId, upload)
+      const ref = await this.attachments.saveImage({ data, mediaType: sniffImage(data, contentType) })
+      const stored = await this.attachments.readImage(ref)
+      await this.client.writeAttachment(runId, epoch, sha256Of(ref), stored.data)
+      blocks.push({ type: 'image', attachment: ref })
+    }
+    return blocks
+  }
+
+  /** Fetch from the server every image of `events` this worker's store does not have. */
+  private async restoreImages(runId: string, events: readonly SessionEvent[]): Promise<void> {
+    for (const ref of eventImages(events)) {
+      const path = this.attachments.imageHostPath(ref)
+      if (path === undefined || await stat(path).then(() => true, () => false)) continue
+      const sha256 = sha256Of(ref)
+      const data = await this.client.readAttachment(runId, sha256)
+      if (data === undefined) {
+        this.ctx.logger.warn(`TonoAgent run ${runId}: image ${sha256} of its conversation is not on the server.`)
+        continue
+      }
+      if (createHash('sha256').update(data).digest('hex') !== sha256) {
+        throw new HarnessError(`image ${sha256} from the server does not match its id`, 'TONO_AGENT_ATTACHMENT_CORRUPT')
+      }
+      // Publish atomically and read-only, as the store itself does; another run may be restoring the same object.
+      await mkdir(dirname(path), { recursive: true, mode: 0o700 })
+      const temporary = `${path}.${randomUUID()}.tmp`
+      try {
+        await writeFile(temporary, data, { mode: 0o400 })
+        await chmod(temporary, 0o400)
+        await rename(temporary, path)
+      } finally {
+        await unlink(temporary).catch(() => {})
+      }
+    }
+  }
+
+  private async turn(run: Active, agent: Agent, texts: readonly UserContent[]): Promise<void> {
     const { assignment } = run
     const draft = { text: '', reasoning: '' }
     let published = { text: '', reasoning: '' }
@@ -557,7 +658,7 @@ export class TonoWorker {
       }
     })()
     try {
-      for (const text of texts) agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+      for (const content of texts) agent.followup(createUserMessage({ content, source: { kind: 'user' } }))
       await agent.whenIdle()
       await this.ctx.sessions.flush(agent.session)
     } finally {

@@ -9,7 +9,12 @@ export interface Assignment {
   readonly tenant: string
   readonly account: string
   readonly session_id: string
-  readonly input: { readonly text: string; readonly files?: readonly string[] }
+  readonly input: {
+    readonly text: string
+    readonly files?: readonly string[]
+    /** Uploads (`upl_…`) the model sees with the text, in order. */
+    readonly images?: readonly string[]
+  }
   readonly snapshot: Snapshot
   readonly previous_runtime_sessions: readonly string[]
   /** Runtime session of the previous done run in this session: the conversation to continue. */
@@ -67,6 +72,8 @@ export interface TranscriptItem {
   readonly call_id?: string
   readonly name?: string
   readonly is_error?: boolean
+  /** The images a user message showed the model. */
+  readonly images?: readonly { readonly media_type: string; readonly width: number; readonly height: number }[]
 }
 
 /** A non-2xx response from the server. */
@@ -140,6 +147,65 @@ export class WorkerClient {
       return (text === '' ? undefined : JSON.parse(text)) as T
     }
     throw lastError
+  }
+
+  /** Send raw bytes or read a raw body; retried on transport errors and 5xx when `retry`. 404 reads as undefined. */
+  private async bytes(
+    method: 'GET' | 'PUT',
+    path: string,
+    body?: Uint8Array,
+    options: { retry?: boolean } = {},
+  ): Promise<{ data: Uint8Array; contentType: string } | undefined> {
+    const attempts = options.retry === true ? 4 : 1
+    let lastError: unknown
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt > 0) await delay(200 * 2 ** attempt)
+      let response: Response
+      try {
+        response = await fetch(this.base + path, {
+          method,
+          headers: { authorization: `Bearer ${this.token}`, ...(body === undefined ? {} : { 'content-type': 'application/octet-stream' }) },
+          ...(body === undefined ? {} : { body }),
+          signal: AbortSignal.timeout(120_000),
+        })
+      } catch (error) {
+        lastError = error
+        continue
+      }
+      if (response.status === 404) return undefined
+      if (!response.ok) {
+        const text = await response.text()
+        let code = 'http_error'
+        try {
+          code = (JSON.parse(text) as { error?: { code?: string } }).error?.code ?? code
+        } catch {}
+        const error = new WorkerApiError(response.status, code, `${method} ${path}: ${response.status} ${text}`)
+        if (response.status >= 500 && attempt + 1 < attempts) {
+          lastError = error
+          continue
+        }
+        throw error
+      }
+      return { data: new Uint8Array(await response.arrayBuffer()), contentType: response.headers.get('content-type') ?? '' }
+    }
+    throw lastError
+  }
+
+  /** The bytes of an upload the run's input lists. */
+  async readUpload(runId: string, upload: string): Promise<{ data: Uint8Array; contentType: string }> {
+    const found = await this.bytes('GET', `/internal/worker/v1/runs/${runId}/uploads/${encodeURIComponent(upload)}`, undefined, { retry: true })
+    if (found === undefined) throw new WorkerApiError(404, 'not_found', `upload ${upload} of run ${runId} is not readable`)
+    return found
+  }
+
+  /** An image of the run's conversation, as the runtime normalized it, by its sha256; undefined if unknown. */
+  async readAttachment(runId: string, sha256: string): Promise<Uint8Array | undefined> {
+    return (await this.bytes('GET', `/internal/worker/v1/runs/${runId}/attachments/${sha256}`, undefined, { retry: true }))?.data
+  }
+
+  /** Keep a normalized image for the run's conversation (idempotent: the id is the bytes' sha256). */
+  async writeAttachment(runId: string, epoch: number, sha256: string, data: Uint8Array): Promise<void> {
+    await this.bytes('PUT', `/internal/worker/v1/runs/${runId}/attachments/${sha256}?epoch=${epoch}`, data, { retry: true })
   }
 
   /** Long-poll for up to `slots` runs. */

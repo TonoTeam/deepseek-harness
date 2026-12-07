@@ -17,7 +17,7 @@ import { ServerPersistence } from './persistence.ts'
 import { TonoWorker } from './worker.ts'
 
 export const name = 'tono-agent-worker'
-export const inject = ['agentLoop', 'agents', 'sessions', 'tools']
+export const inject = ['agentLoop', 'agents', 'attachments', 'sessions', 'tools']
 
 const settings = z.object({
   TONO_AGENT_URL: z.string().url(),
