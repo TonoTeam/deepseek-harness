@@ -52,6 +52,19 @@ export interface JsonSchemaObject extends JsonSchemaNode {
   readonly type: 'object'
 }
 
+/** One conversation item of a run, as the history API shows it. */
+export interface TranscriptItem {
+  readonly role: 'user' | 'assistant' | 'tool'
+  readonly at: string
+  readonly text?: string
+  readonly reasoning?: string
+  readonly interrupted?: true
+  readonly tool_calls?: readonly { readonly call_id: string; readonly name: string; readonly arguments: string }[]
+  readonly call_id?: string
+  readonly name?: string
+  readonly is_error?: boolean
+}
+
 /** A non-2xx response from the server. */
 export class WorkerApiError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) {
@@ -173,8 +186,9 @@ export class WorkerClient {
       { epoch, first_seq: firstSeq, events })
   }
 
-  draft(runId: string, epoch: number, attempt: number, text: string): Promise<void> {
-    return this.request('POST', `/internal/worker/v1/runs/${runId}/draft`, { epoch, attempt, text })
+  draft(runId: string, epoch: number, attempt: number, text: string, reasoning?: string): Promise<void> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/draft`,
+      { epoch, attempt, text, ...(reasoning === undefined || reasoning === '' ? {} : { reasoning }) })
   }
 
   emit(runId: string, epoch: number, type: string, data: unknown): Promise<unknown> {
@@ -208,8 +222,10 @@ export class WorkerClient {
     result: unknown,
     error: string | null,
     runtimeSession: string | null,
+    transcript?: readonly TranscriptItem[],
   ): Promise<unknown> {
     return this.request('POST', `/internal/worker/v1/runs/${runId}/finish`,
-      { epoch, status, result, error, runtime_session: runtimeSession }, { retry: true })
+      { epoch, status, result, error, runtime_session: runtimeSession, ...(transcript === undefined ? {} : { transcript }) },
+      { retry: true })
   }
 }

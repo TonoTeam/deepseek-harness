@@ -7,7 +7,10 @@ import { HarnessError } from '@deepseek-ai/dsh-error'
 import { createUserMessage, type ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, interruptedTurnClosers, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import { WorkerApiError, type Assignment, type GatewayTool, type JsonSchemaNode, type JsonSchemaObject, type SeedRef, type WorkerClient } from './client.ts'
+import {
+  WorkerApiError, type Assignment, type GatewayTool, type JsonSchemaNode, type JsonSchemaObject, type SeedRef, type TranscriptItem,
+  type WorkerClient,
+} from './client.ts'
 import type { ServerPersistence } from './persistence.ts'
 
 type PromptSections = {
@@ -50,6 +53,58 @@ interface Active {
   agent?: Agent
   lost: boolean
   cancelled: boolean
+  /** Progress events sent to the server, in order; awaited before the run settles. */
+  emits: Promise<void>
+  /** Tool names by call id, for the matching results. */
+  readonly calls: Map<string, string>
+}
+
+/** Longest text of one tool argument or result in progress events and transcripts. */
+const ACTIVITY_LIMIT = 2000
+/** Longest reasoning kept per assistant message in transcripts and progress events. */
+const REASONING_LIMIT = 20_000
+
+function clip(text: string, limit: number): string {
+  return text.length > limit ? `${text.slice(0, limit)}…` : text
+}
+
+function blockText(content: readonly { type: string; text?: string }[], type: string): string {
+  return content.flatMap(block => block.type === type && typeof block.text === 'string' ? [block.text] : []).join('')
+}
+
+/** The run's conversation items from its runtime session events (after the conversation history). */
+function transcript(events: readonly SessionEvent[]): TranscriptItem[] {
+  const items: TranscriptItem[] = []
+  const names = new Map<string, string>()
+  for (const event of events) {
+    const at = new Date(event.time).toISOString()
+    if (event.type === 'user/message') {
+      const message = event.data
+      if (message.source.kind !== 'user') continue
+      const text = blockText(message.content, 'text')
+      // Resume notes are the worker's own, not the user's.
+      if (text === '' || text.startsWith(RESUME_NOTE) || text.startsWith(WAIT_NOTE)) continue
+      items.push({ role: 'user', at, text })
+    } else if (event.type === 'assistant/message') {
+      const { content } = event.data.message
+      const calls = content.flatMap(block => block.type === 'tool-call'
+        ? [{ call_id: block.id as string, name: block.name, arguments: clip(block.arguments, ACTIVITY_LIMIT) }] : [])
+      for (const call of calls) names.set(call.call_id, call.name)
+      const reasoning = blockText(content, 'reasoning')
+      items.push({
+        role: 'assistant', at, text: blockText(content, 'text'),
+        ...(reasoning === '' ? {} : { reasoning: clip(reasoning, REASONING_LIMIT) }),
+        ...(calls.length === 0 ? {} : { tool_calls: calls }),
+        ...(event.data.interrupted === true ? { interrupted: true as const } : {}),
+      })
+    } else if (event.type === 'tool/result') {
+      const { message } = event.data
+      const callId = message.toolCallId as string
+      items.push({ role: 'tool', at, call_id: callId, name: names.get(callId) ?? '', is_error: message.isError === true,
+        text: clip(blockText(message.content, 'text'), ACTIVITY_LIMIT) })
+    }
+  }
+  return items
 }
 
 type ValueSpec = Record<string, unknown>
@@ -114,22 +169,57 @@ export class TonoWorker {
   readonly workerId: string
   private readonly stop = new AbortController()
   private readonly active = new Map<string, Active>()
-  private readonly drafts = new WeakMap<Agent, { text: string }>()
+  private readonly drafts = new WeakMap<Agent, { text: string; reasoning: string }>()
   private readonly stopStream: () => void
   private readonly loops: Promise<void>[]
 
   constructor(private readonly ctx: Context, private readonly client: WorkerClient,
     private readonly persistence: ServerPersistence, private readonly options: TonoWorkerOptions) {
     this.workerId = options.workerId ?? `dsh-${randomUUID()}`
-    this.stopStream = ctx.on('agent/assistant-stream', ({ agent, frame }) => {
+    const stopDrafts = ctx.on('agent/assistant-stream', ({ agent, frame }) => {
       const draft = this.drafts.get(agent)
       if (draft === undefined) return
-      if (frame.type === 'start') draft.text = ''
+      if (frame.type === 'start') {
+        draft.text = ''
+        draft.reasoning = ''
+      }
       // Keep the beginning: clients render a streaming draft from its start (the server keeps the same prefix).
       if (frame.type === 'chunk' && frame.chunk.type === 'text-delta' && draft.text.length < DRAFT_LIMIT) {
         draft.text = (draft.text + frame.chunk.text).slice(0, DRAFT_LIMIT)
       }
+      if (frame.type === 'chunk' && frame.chunk.type === 'reasoning-delta' && draft.reasoning.length < DRAFT_LIMIT) {
+        draft.reasoning = (draft.reasoning + frame.chunk.text).slice(0, DRAFT_LIMIT)
+      }
     })
+    // Durable progress for UIs: every tool call and result (runtime tools included) and each committed assistant
+    // message, as `runtime.*` run events.
+    const stopActivity = ctx.on('session/event', (session, event) => {
+      const [, runId, attempt] = /^tono-(.+)-(\d+)$/.exec(session.id) ?? []
+      const run = runId === undefined ? undefined : this.active.get(runId)
+      if (run === undefined || String(run.assignment.attempt) !== attempt) return
+      if (event.type === 'tool/call') {
+        run.calls.set(event.data.callId as string, event.data.name)
+        this.progress(run, 'tool.started', { call_id: event.data.callId, name: event.data.name,
+          arguments: clip(event.data.arguments, ACTIVITY_LIMIT) })
+      } else if (event.type === 'tool/result') {
+        const { message } = event.data
+        this.progress(run, 'tool.finished', { call_id: message.toolCallId, name: run.calls.get(message.toolCallId as string) ?? '',
+          is_error: message.isError === true, output: clip(blockText(message.content, 'text'), ACTIVITY_LIMIT) })
+      } else if (event.type === 'assistant/message') {
+        const { content } = event.data.message
+        const reasoning = blockText(content, 'reasoning')
+        this.progress(run, 'assistant.message', {
+          text: blockText(content, 'text'),
+          ...(reasoning === '' ? {} : { reasoning: clip(reasoning, REASONING_LIMIT) }),
+          tool_calls: content.flatMap(block => block.type === 'tool-call' ? [{ call_id: block.id, name: block.name }] : []),
+          ...(event.data.interrupted === true ? { interrupted: true } : {}),
+        })
+      }
+    })
+    this.stopStream = () => {
+      stopDrafts()
+      stopActivity()
+    }
     this.loops = [this.leaseLoop(), this.heartbeatLoop()]
   }
 
@@ -160,7 +250,7 @@ export class TonoWorker {
         continue
       }
       for (const assignment of assignments) {
-        const state: Active = { assignment, lost: false, cancelled: false }
+        const state: Active = { assignment, lost: false, cancelled: false, emits: Promise.resolve(), calls: new Map() }
         this.active.set(assignment.run_id, state)
         const work = this.execute(state)
           .catch((error: unknown) => { this.ctx.logger.warn(`TonoAgent run ${assignment.run_id} failed in the worker.`, error) })
@@ -203,6 +293,19 @@ export class TonoWorker {
         this.ctx.logger.warn('TonoAgent heartbeat failed.', error)
       }
     }
+  }
+
+  /** Send one progress event, after the ones before it. Progress is best effort: a failure is only logged. */
+  private progress(run: Active, type: string, data: unknown): void {
+    const { run_id: id, epoch } = run.assignment
+    run.emits = run.emits.then(async () => {
+      if (run.lost) return
+      try {
+        await this.client.emit(id, epoch, type, data)
+      } catch (error) {
+        this.ctx.logger.debug(`TonoAgent run ${id}: progress event ${type} failed.`, error)
+      }
+    })
   }
 
   /** Hand steering input sent into the run to the model at its next step. */
@@ -287,10 +390,21 @@ export class TonoWorker {
     }
   }
 
-  private async settle(run: Active, result: Outcome): Promise<void> {
+  /** Settle with the run's transcript: the events of `session` after the conversation history (`skip`). */
+  private async settle(run: Active, result: Outcome, session?: string, skip = 0): Promise<void> {
     const { run_id: id, epoch } = run.assignment
     const body = result.text === null ? null : { text: result.text }
-    await this.client.finish(id, epoch, result.status, body, result.error, result.session ?? null)
+    let items: TranscriptItem[] | undefined
+    const source = result.session ?? session
+    if (source !== undefined) {
+      try {
+        items = transcript((await this.client.readEvents(source, skip)).events.map(event => JSON.parse(event) as SessionEvent))
+      } catch (error) {
+        this.ctx.logger.warn(`TonoAgent run ${id}: building its transcript failed.`, error)
+      }
+    }
+    await run.emits
+    await this.client.finish(id, epoch, result.status, body, result.error, result.session ?? null, items)
   }
 
   private async execute(run: Active): Promise<void> {
@@ -301,7 +415,7 @@ export class TonoWorker {
     // A previous attempt may have committed its Turn before the lease was lost: deliver that result.
     for (const id of [...assignment.previous_runtime_sessions].reverse()) {
       const previous = await this.readOutcome(id, seed.length)
-      if (previous !== undefined) return this.settle(run, previous)
+      if (previous !== undefined) return this.settle(run, previous, id, seed.length)
     }
     const start: Start = await this.resumable(run, seed.length) ?? {
       events: seed,
@@ -342,7 +456,7 @@ export class TonoWorker {
             }
           }
           try {
-            await this.settle(run, result)
+            await this.settle(run, result, sessionId, seed.length)
           } catch (error) {
             // Input arrived between the take and the finish: run it too.
             if (error instanceof WorkerApiError && error.code === 'inputs_pending') {
@@ -360,7 +474,7 @@ export class TonoWorker {
       if (run.lost || this.stop.signal.aborted) return
       const code = error instanceof HarnessError ? error.code : 'WORKER_ERROR'
       this.ctx.logger.warn(`TonoAgent run ${assignment.run_id} raised.`, error)
-      await this.settle(run, { status: 'failed', text: null, error: code })
+      await this.settle(run, { status: 'failed', text: null, error: code }, sessionId, seed.length)
     } finally {
       runSignal.abort()
       unbind()
@@ -408,16 +522,16 @@ export class TonoWorker {
 
   private async turn(run: Active, agent: Agent, texts: readonly string[]): Promise<void> {
     const { assignment } = run
-    const draft = { text: '' }
-    let published = ''
+    const draft = { text: '', reasoning: '' }
+    let published = { text: '', reasoning: '' }
     this.drafts.set(agent, draft)
     const watching = new AbortController()
     const publishing = (async () => {
       while (!watching.signal.aborted) {
-        if (draft.text !== published) {
-          const current = draft.text
+        if (draft.text !== published.text || draft.reasoning !== published.reasoning) {
+          const current = { ...draft }
           try {
-            await this.client.draft(assignment.run_id, assignment.epoch, assignment.attempt, current)
+            await this.client.draft(assignment.run_id, assignment.epoch, assignment.attempt, current.text, current.reasoning)
             published = current
           } catch (error) {
             this.ctx.logger.debug('TonoAgent draft publish failed.', error)
