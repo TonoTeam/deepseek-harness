@@ -28,6 +28,8 @@ export interface Snapshot {
   readonly model: string | null
   readonly runtime_tools: readonly string[]
   readonly gateway_tools: readonly GatewayTool[]
+  /** The agent's reasoning effort; absent means the worker's own default. */
+  readonly reasoning_effort?: string
 }
 
 /** A tool executed by the server on the worker's behalf. */

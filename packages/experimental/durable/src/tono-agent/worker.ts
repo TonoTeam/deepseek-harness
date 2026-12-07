@@ -4,7 +4,7 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import { HarnessError } from '@deepseek-ai/dsh-error'
-import { createUserMessage, type ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, interruptedTurnClosers, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
@@ -434,6 +434,10 @@ export class TonoWorker {
       base: assignment.history_session ? { session: assignment.history_session, count: seed.length } : undefined,
     }
     const sessionId = SessionId(`tono-${assignment.run_id}-${assignment.attempt}`)
+    // The agent's own effort wins over the worker's default.
+    const effort = assignment.snapshot.reasoning_effort === undefined
+      ? this.options.reasoningEffort
+      : ReasoningEffortId(assignment.snapshot.reasoning_effort)
     const unbind = this.persistence.bind(sessionId, { runId: assignment.run_id, epoch: assignment.epoch, seed: start.base })
     const runSignal = new AbortController()
     const signal = AbortSignal.any([this.stop.signal, runSignal.signal])
@@ -444,7 +448,7 @@ export class TonoWorker {
         agentOptions: {
           provider: this.options.provider,
           model: assignment.snapshot.model ?? this.options.model,
-          ...(this.options.reasoningEffort === undefined ? {} : { reasoningEffort: this.options.reasoningEffort }),
+          ...(effort === undefined ? {} : { reasoningEffort: effort }),
         },
         signal,
         setup: (agentCtx) => { this.compose(agentCtx, run) },
