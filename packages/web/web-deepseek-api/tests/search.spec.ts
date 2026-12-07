@@ -243,6 +243,39 @@ describe('Search API triggering question', () => {
   it('omits ori_question when sending it is disabled', async () => {
     expect(await searchFromPrompt({ sendOriginalQuestion: false })).not.toHaveProperty('ori_question')
   })
+  it('sends the initiating Session id and its registered request headers with searches and fetches', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL, _init?: RequestInit) => {
+      const url = input instanceof Request ? input.url : input.toString()
+      return jsonResponse(url.endsWith('/fetch') ? { content: 'page' } : searchResponse())
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const ctx = new Context()
+    try {
+      await ctx.plugin(SessionProjectionRegistry)
+      await ctx.plugin(AgentRegistry)
+      await ctx.plugin(WebRuntime, { searchProvider: 'deepseek-search-api', fetchProvider: 'deepseek-fetch-api' })
+      ctx.provide(DSH_LAUNCH_ENVIRONMENT_KEY, createLaunchEnvironmentSnapshot([{ source: 'process', values: { DEEPSEEK_API_KEY: 'ds-key' } }]))
+      // What deepseek-llm-api-extensions answers once a plugin registered its headers (the TonoAgent worker does).
+      const registered = { headers: ({ sessionId }: { sessionId?: string }) => ({ 'x-deepseek-harness-tono-account': `owner-of-${sessionId}` }) }
+      ctx.provide('deepseekLlmApiExtensions' as never, registered as never)
+      await ctx.plugin(DeepSeekAuth)
+      await ctx.plugin(webApiPlugin, {})
+      const session = { id: 'tono-run1-2', deriveMessages: () => [], requestContext: () => undefined }
+      const agent = { session } as unknown as Agent
+      await ctx.agents.withInitiator(agent, async () => {
+        await ctx.web.search({ query: 'DeepSeek V4' })
+        await ctx.web.fetch({ url: 'https://a.test' })
+      })
+      for (const [, init] of fetchMock.mock.calls) {
+        expect(init?.headers).toMatchObject({
+          authorization: 'Bearer ds-key',
+          'x-deepseek-harness-session-id': 'tono-run1-2',
+          'x-deepseek-harness-tono-account': 'owner-of-tono-run1-2',
+        })
+      }
+      expect(fetchMock).toHaveBeenCalledTimes(2)
+    } finally { await ctx.fiber.dispose() }
+  })
 })
 
 describe('Search API configuration and failures', () => {

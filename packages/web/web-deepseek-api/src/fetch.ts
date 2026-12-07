@@ -18,6 +18,8 @@ export interface DeepSeekFetchApiOptions {
   auth: DeepSeekWebAuth
   /** Settings that endpoint failures of the fetch name. */
   guidance: DeepSeekWebGuidance
+  /** Request identity headers of the initiating Session (its id and registered `x-deepseek-harness-` headers). */
+  headers?: Readonly<Record<string, string>>
 }
 
 /**
@@ -55,6 +57,7 @@ export class DeepSeekFetchApiProvider implements WebFetchProvider {
         return { url: request.url, statusCode: 200, body: { kind: 'text', content: payload.content }, truncated: false }
       },
       guidance: options.guidance,
+      ...options.headers === undefined ? {} : { headers: options.headers },
     }, signal)
   }
 }

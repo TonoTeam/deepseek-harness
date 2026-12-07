@@ -1,6 +1,11 @@
 /**
  * TonoAgent runtime worker plugin: a stateless DSH process that serves runs for every tenant and agent.
  * Configure with TONO_AGENT_URL, TONO_AGENT_WORKER_TOKEN and TONO_AGENT_WORKER_SLOTS.
+ *
+ * TONO_AGENT_ATTRIBUTION_HEADERS=1 adds the run's account and device to every model request (and, through
+ * web-deepseek-api, every search and fetch) as `x-deepseek-harness-tono-account` / `-device`, so the model gateway
+ * (TonoGate) bills each request to its user. Turn it on only when DEEPSEEK_BASE_URL points at TonoGate: the gateway
+ * strips these headers, a provider reached directly would receive them.
  * @module
  */
 import type { Context } from '@deepseek-ai/cordis'
@@ -22,7 +27,13 @@ const settings = z.object({
   TONO_AGENT_PROVIDER: z.string().default('deepseek-official'),
   TONO_AGENT_MODEL: z.string().default('deepseek-flash'),
   TONO_AGENT_REASONING_EFFORT: z.string().optional(),
+  TONO_AGENT_ATTRIBUTION_HEADERS: z.enum(['0', '1', 'false', 'true']).default('0'),
 })
+
+/** The part of `deepseekLlmApiExtensions` the worker uses (the service is not a dependency of this package). */
+interface HeaderRegistry {
+  registerHeader(name: string, provider: { value(request: { readonly sessionId?: string }): string | undefined }): unknown
+}
 
 export async function apply(ctx: Context): Promise<void> {
   const config = settings.parse(process.env)
@@ -35,6 +46,13 @@ export async function apply(ctx: Context): Promise<void> {
     model: config.TONO_AGENT_MODEL,
     reasoningEffort: config.TONO_AGENT_REASONING_EFFORT === undefined ? undefined : ReasoningEffortId(config.TONO_AGENT_REASONING_EFFORT),
   })
+  if (config.TONO_AGENT_ATTRIBUTION_HEADERS === '1' || config.TONO_AGENT_ATTRIBUTION_HEADERS === 'true') {
+    ctx.inject(['deepseekLlmApiExtensions'], (child) => {
+      const headers = (child as unknown as { deepseekLlmApiExtensions: HeaderRegistry }).deepseekLlmApiExtensions
+      headers.registerHeader('x-deepseek-harness-tono-account', { value: request => worker.identity(request.sessionId)?.account })
+      headers.registerHeader('x-deepseek-harness-tono-device', { value: request => worker.identity(request.sessionId)?.device })
+    })
+  }
   process.stderr.write(`tono-agent-worker: ${worker.workerId} ready with ${config.TONO_AGENT_WORKER_SLOTS} slots\n`)
   ctx.effect(() => async () => { await worker.close() }, 'tono-agent worker')
 }

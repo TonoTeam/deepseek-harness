@@ -17,6 +17,8 @@ export interface Assignment {
   /** The previous attempt suspended on an external tool whose result has arrived. */
   readonly resumed_after_wait?: boolean
   readonly lease_ttl_secs: number
+  /** The device the run was started from, when its caller said (or its session's hardware target). */
+  readonly device?: string | null
 }
 
 /** The resolved preset a run executes with. */

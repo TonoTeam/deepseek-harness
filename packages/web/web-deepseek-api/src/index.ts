@@ -148,6 +148,15 @@ function latestUserQuestion(session: Session | undefined): string | undefined {
   return extractTextContent(prompt.content, { separator: '\n' })
 }
 
+/** The part of `deepseekLlmApiExtensions` read here: the headers registered for one model request. */
+interface HeaderSource {
+  headers(request: { readonly sessionId?: string }): Readonly<Record<string, string>>
+}
+
+function withHeaders(headers: Readonly<Record<string, string>> | undefined): { headers?: Readonly<Record<string, string>> } {
+  return headers === undefined ? {} : { headers }
+}
+
 /**
  * Register the Search API and Fetch API providers over one live settings section. Each operation reads one settings
  * snapshot and the route of the initiating Session's latest model request; each `ready()` call reads one settings
@@ -163,17 +172,27 @@ export function apply(ctx: Context, config: Config): void {
     resolveTarget(ctx, capability, own(capability), llmProvider)
   const current = (capability: Capability) =>
     target(capability, ctx.get('agents')?.currentInitiator()?.session.requestContext()?.provider)
+  // The initiating Session's identity, as its model requests carry it: the session id and every header registered
+  // with deepseekLlmApiExtensions (for example a gateway's attribution headers).
+  const identity = (): Readonly<Record<string, string>> | undefined => {
+    const id = (ctx.get('agents')?.currentInitiator()?.session as { readonly id?: unknown } | undefined)?.id
+    if (typeof id !== 'string' || id.length === 0) return undefined
+    const sessionId = id
+    const registry = (ctx as unknown as { get(name: string): HeaderSource | undefined }).get('deepseekLlmApiExtensions')
+    return { ...registry?.headers({ sessionId }), 'x-deepseek-harness-session-id': sessionId }
+  }
   const ready = (capability: Capability) => (llmProvider: string | undefined): Promise<boolean> =>
     isDeepSeekWebAuthReady(target(capability, llmProvider).auth)
   const searchApi = new DeepSeekSearchApiProvider(() => ({
     ...current('search'),
+    ...withHeaders(identity()),
     count: config.count.get(),
     requestsPerSecond: config.searchRequestsPerSecond.get(),
     ...config.sendOriginalQuestion.get() ? {
       originalQuestion: () => latestUserQuestion(ctx.get('agents')?.currentInitiator()?.session),
     } : {},
   }))
-  const fetchApi = new DeepSeekFetchApiProvider(() => current('fetch'))
+  const fetchApi = new DeepSeekFetchApiProvider(() => ({ ...current('fetch'), ...withHeaders(identity()) }))
   ctx.web.registerSearchProvider({
     id: searchApi.id,
     description: searchApi.description,

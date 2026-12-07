@@ -36,6 +36,8 @@ export interface DeepSeekSearchApiOptions {
   requestsPerSecond: number
   /** Read the user question that triggered the search; undefined or blank sends none. */
   originalQuestion?: () => string | undefined
+  /** Request identity headers of the initiating Session (its id and registered `x-deepseek-harness-` headers). */
+  headers?: Readonly<Record<string, string>>
 }
 
 /**
@@ -106,6 +108,7 @@ export class DeepSeekSearchApiProvider implements WebSearchProvider {
         ...question === undefined ? {} : { ori_question: question },
       },
       decode: mapSearchResponse,
+      ...options.headers === undefined ? {} : { headers: options.headers },
       waitToSend: waitSignal => this.waitForRequestSlot(options.requestsPerSecond, waitSignal),
       guidance: options.guidance,
     }, signal)

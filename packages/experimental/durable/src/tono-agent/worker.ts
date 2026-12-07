@@ -223,6 +223,18 @@ export class TonoWorker {
     this.loops = [this.leaseLoop(), this.heartbeatLoop()]
   }
 
+  /**
+   * The account (and device) of the run a runtime session (`tono-<run>-<attempt>`) belongs to, while that
+   * attempt runs here: what the model gateway bills the session's requests to.
+   */
+  identity(sessionId: string | undefined): { readonly account: string; readonly device?: string } | undefined {
+    const [, runId, attempt] = /^tono-(.+)-(\d+)$/.exec(sessionId ?? '') ?? []
+    const run = runId === undefined ? undefined : this.active.get(runId)
+    if (run === undefined || String(run.assignment.attempt) !== attempt) return undefined
+    const { account, device } = run.assignment
+    return device === undefined || device === null ? { account } : { account, device }
+  }
+
   /** Stop leasing, interrupt active runs (their leases expire and another worker resumes them). */
   async close(): Promise<void> {
     this.stop.abort()
