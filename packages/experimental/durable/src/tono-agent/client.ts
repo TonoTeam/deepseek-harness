@@ -24,6 +24,8 @@ export interface Assignment {
   readonly lease_ttl_secs: number
   /** The device the run was started from, when its caller said (or its session's hardware target). */
   readonly device?: string | null
+  /** Receipts of background tasks the session started, handed to the model before the run's input. */
+  readonly notes?: readonly string[]
 }
 
 /** The resolved preset a run executes with. */

@@ -87,7 +87,8 @@ function transcript(events: readonly SessionEvent[]): TranscriptItem[] {
     if (event.type === 'user/message') {
       const message = event.data
       if (message.source.kind !== 'user') continue
-      const text = blockText(message.content, 'text')
+      // What the user said: without the task receipts the server put in front of it.
+      const text = blockText(message.content.filter(block => block.type !== 'text' || !block.text.startsWith(TASK_NOTE_PREFIX)), 'text')
       const images = imageRefs(message.content).map(ref => ({ media_type: ref.mediaType, width: ref.width, height: ref.height }))
       // Resume notes are the worker's own, not the user's.
       if (text === '' || text.startsWith(RESUME_NOTE) || text.startsWith(WAIT_NOTE)) continue
@@ -150,6 +151,9 @@ interface Start {
   /** Set when resuming: the message that continues the interrupted turn instead of the run's input. */
   readonly continuation?: string | undefined
 }
+
+/** How the server starts a background task's receipt (a note, not something the user said). */
+const TASK_NOTE_PREFIX = '[Background task finished]'
 
 const RESUME_NOTE = 'The previous attempt at this task was interrupted (the worker running it stopped). Everything above '
   + 'is preserved: your earlier messages and the tool results that were recorded. Continue the same task from where it '
@@ -482,8 +486,10 @@ export class TonoWorker {
     // Images the conversation already showed the model must be in this worker's store before the agent replays them.
     await this.restoreImages(assignment.run_id, start.events)
     // A fresh turn shows the run's images with its text; a resumed one already has them in its events.
+    // Receipts of background tasks come first, in the same message, so they belong to this turn.
+    const notes: UserContent = (assignment.notes ?? []).map(text => ({ type: 'text', text }))
     const first: UserContent = start.continuation === undefined
-      ? [{ type: 'text', text: prompt(assignment) }, ...await this.admitImages(run)]
+      ? [...notes, { type: 'text', text: prompt(assignment) }, ...await this.admitImages(run)]
       : [{ type: 'text', text: start.continuation }]
     const sessionId = SessionId(`tono-${assignment.run_id}-${assignment.attempt}`)
     // The agent's own effort wins over the worker's default.
