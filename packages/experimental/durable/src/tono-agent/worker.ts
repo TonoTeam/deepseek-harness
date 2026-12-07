@@ -7,7 +7,7 @@ import { HarnessError } from '@deepseek-ai/dsh-error'
 import { createUserMessage, type ReasoningEffortId } from '@deepseek-ai/dsh-llm'
 import { SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, interruptedTurnClosers, type SessionEvent } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
-import type { Assignment, GatewayTool, JsonSchemaObject, SeedRef, WorkerClient } from './client.ts'
+import { WorkerApiError, type Assignment, type GatewayTool, type JsonSchemaNode, type JsonSchemaObject, type SeedRef, type WorkerClient } from './client.ts'
 import type { ServerPersistence } from './persistence.ts'
 
 type PromptSections = {
@@ -52,19 +52,31 @@ interface Active {
   cancelled: boolean
 }
 
-type ParameterSpec = Record<string, { type: string; description?: string; required?: true; items?: { type: string } }>
+type ValueSpec = Record<string, unknown>
+type ParameterSpec = Record<string, ValueSpec>
+
+/** Convert one JSON Schema node into DSH's value spec, recursively (nested objects need explicit openness). */
+function valueSpec(schema: JsonSchemaNode): ValueSpec {
+  const annotations = schema.description === undefined ? {} : { description: schema.description }
+  switch (schema.type) {
+    case 'object':
+      return { ...annotations, type: 'object', additionalProperties: schema.additionalProperties ?? true,
+        ...(schema.properties === undefined ? {} : { properties: parameterSpec(schema) }) }
+    case 'array':
+      return { ...annotations, type: 'array', ...(schema.items === undefined ? {} : { items: valueSpec(schema.items) }) }
+    case undefined:
+      return { ...annotations, type: 'json' }
+    default:
+      return { ...annotations, type: schema.type, ...(schema.enum === undefined || schema.enum.length === 0 ? {} : { enum: schema.enum }) }
+  }
+}
 
 /** Convert the gateway's JSON Schema object into DSH's parameter spec. */
-function parameterSpec(schema: JsonSchemaObject): ParameterSpec {
+function parameterSpec(schema: JsonSchemaObject | JsonSchemaNode): ParameterSpec {
   const required = new Set(schema.required ?? [])
   const spec: ParameterSpec = {}
   for (const [name, property] of Object.entries(schema.properties ?? {})) {
-    spec[name] = {
-      type: property.type,
-      ...(property.description === undefined ? {} : { description: property.description }),
-      ...(property.items === undefined ? {} : { items: { type: property.items.type } }),
-      ...(required.has(name) ? { required: true as const } : {}),
-    }
+    spec[name] = { ...valueSpec(property), ...(required.has(name) ? { required: true as const } : {}) }
   }
   return spec
 }
@@ -80,7 +92,8 @@ interface Start {
 const RESUME_NOTE = 'The previous attempt at this task was interrupted (the worker running it stopped). Everything above '
   + 'is preserved: your earlier messages and the tool results that were recorded. Continue the same task from where it '
   + 'stopped and finish it. Do not repeat a tool call that already succeeded.'
-const WAIT_NOTE = 'The external tool you called has returned; its result is above. Continue the task from there.'
+const WAIT_NOTE = 'The tool you were waiting on (an external tool or the user\'s answers) has returned; its result is above. '
+  + 'Continue the task from there.'
 const LEDGER_OUTPUT_LIMIT = 4000
 /** Longest streaming draft sent to the server, in characters (the final result is not limited by this). */
 const DRAFT_LIMIT = 262_144
@@ -168,7 +181,7 @@ export class TonoWorker {
       if (signal.aborted || this.active.size === 0) continue
       const runs = [...this.active.values()].map(run => ({ run_id: run.assignment.run_id, epoch: run.assignment.epoch }))
       try {
-        const { lost, cancel } = await this.client.heartbeat(this.workerId, runs)
+        const { lost, cancel, steering } = await this.client.heartbeat(this.workerId, runs)
         for (const id of lost) {
           const run = this.active.get(id)
           if (run === undefined) continue
@@ -181,9 +194,25 @@ export class TonoWorker {
           run.cancelled = true
           run.agent?.cancel({ kind: 'user' })
         }
+        for (const id of steering ?? []) {
+          const run = this.active.get(id)
+          if (run?.agent === undefined || run.cancelled || run.lost) continue
+          void this.steer(run, run.agent)
+        }
       } catch (error) {
         this.ctx.logger.warn('TonoAgent heartbeat failed.', error)
       }
+    }
+  }
+
+  /** Hand steering input sent into the run to the model at its next step. */
+  private async steer(run: Active, agent: Agent): Promise<void> {
+    const { run_id: id, epoch } = run.assignment
+    try {
+      const { inputs } = await this.client.takeInputs(id, epoch, false)
+      for (const input of inputs) agent.steer(createUserMessage({ content: [{ type: 'text', text: input.text }], source: { kind: 'user' } }))
+    } catch (error) {
+      this.ctx.logger.warn(`TonoAgent run ${id}: taking steering input failed.`, error)
     }
   }
 
@@ -297,13 +326,36 @@ export class TonoWorker {
       try {
         run.agent = handle.agent
         if (run.cancelled) handle.agent.cancel({ kind: 'user' })
-        await this.turn(run, handle.agent, start.continuation ?? prompt(assignment))
+        // The texts of the next turns; none after a finish was refused for pending input, which is taken next.
+        let texts: readonly string[] = [start.continuation ?? prompt(assignment)]
+        for (;;) {
+          if (texts.length > 0) await this.turn(run, handle.agent, texts)
+          if (run.lost || this.stop.signal.aborted) return
+          const settled = await this.readOutcome(sessionId, start.events.length)
+          const result = settled ?? { status: 'failed' as const, text: null, error: 'INTERRUPTED' }
+          // Input queued into the run while it worked becomes its next turns; the run is done after the last one.
+          if (result.status === 'done' && !run.cancelled) {
+            const { inputs } = await this.client.takeInputs(assignment.run_id, assignment.epoch, true)
+            if (inputs.length > 0) {
+              texts = inputs.map(input => input.text)
+              continue
+            }
+          }
+          try {
+            await this.settle(run, result)
+          } catch (error) {
+            // Input arrived between the take and the finish: run it too.
+            if (error instanceof WorkerApiError && error.code === 'inputs_pending') {
+              texts = []
+              continue
+            }
+            throw error
+          }
+          return
+        }
       } finally {
         await handle.dispose()
       }
-      if (run.lost || this.stop.signal.aborted) return
-      const settled = await this.readOutcome(sessionId, start.events.length)
-      await this.settle(run, settled ?? { status: 'failed', text: null, error: 'INTERRUPTED' })
     } catch (error) {
       if (run.lost || this.stop.signal.aborted) return
       const code = error instanceof HarnessError ? error.code : 'WORKER_ERROR'
@@ -354,7 +406,7 @@ export class TonoWorker {
     })))
   }
 
-  private async turn(run: Active, agent: Agent, text: string): Promise<void> {
+  private async turn(run: Active, agent: Agent, texts: readonly string[]): Promise<void> {
     const { assignment } = run
     const draft = { text: '' }
     let published = ''
@@ -375,7 +427,7 @@ export class TonoWorker {
       }
     })()
     try {
-      agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
+      for (const text of texts) agent.followup(createUserMessage({ content: [{ type: 'text', text }], source: { kind: 'user' } }))
       await agent.whenIdle()
       await this.ctx.sessions.flush(agent.session)
     } finally {

@@ -36,11 +36,20 @@ export interface GatewayTool {
   readonly replay: 'safe' | 'idempotent' | 'never'
 }
 
-/** The subset of JSON Schema the gateway catalog uses. */
-export interface JsonSchemaObject {
-  readonly type: 'object'
-  readonly properties?: Readonly<Record<string, { type: string; description?: string; items?: { type: string } }>>
+/** One JSON Schema node of a gateway tool's parameters (the subset DSH accepts). */
+export interface JsonSchemaNode {
+  readonly type?: string
+  readonly description?: string
+  readonly properties?: Readonly<Record<string, JsonSchemaNode>>
   readonly required?: readonly string[]
+  readonly additionalProperties?: boolean
+  readonly items?: JsonSchemaNode
+  readonly enum?: readonly (string | number | boolean | null)[]
+}
+
+/** The parameters object of a gateway tool. */
+export interface JsonSchemaObject extends JsonSchemaNode {
+  readonly type: 'object'
 }
 
 /** A non-2xx response from the server. */
@@ -122,7 +131,11 @@ export class WorkerClient {
       { retry: true, timeoutMs: waitMs + 30_000, signal })
   }
 
-  heartbeat(workerId: string, runs: { run_id: string; epoch: number }[]): Promise<{ lost: string[]; cancel: string[] }> {
+  /** `steering`: held runs with steering input waiting (older servers omit it). */
+  heartbeat(
+    workerId: string,
+    runs: { run_id: string; epoch: number }[],
+  ): Promise<{ lost: string[]; cancel: string[]; steering?: string[] }> {
     return this.request('POST', '/internal/worker/v1/heartbeat', { worker_id: workerId, runs }, { retry: true })
   }
 
@@ -178,6 +191,14 @@ export class WorkerClient {
   ): Promise<{ ok: boolean; output: unknown; suspended?: boolean }> {
     return this.request('POST', `/internal/worker/v1/runs/${runId}/tools/${encodeURIComponent(callId)}`,
       { epoch, tool, args }, { timeoutMs: 15 * 60_000, signal })
+  }
+
+  /**
+   * Take input sent into the run: steering input only, or (`all`, at the end of a turn) queued input too.
+   * Taken input is consumed on the server, so this is never retried.
+   */
+  takeInputs(runId: string, epoch: number, all: boolean): Promise<{ inputs: { id: string; text: string }[] }> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/inputs/take`, { epoch, all })
   }
 
   finish(
