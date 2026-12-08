@@ -39,6 +39,8 @@ export interface Snapshot {
   readonly gateway_tools: readonly GatewayTool[]
   /** The agent's reasoning effort; absent means the worker's own default. */
   readonly reasoning_effort?: string
+  /** Most images the model sees in the conversation, the latest ones; absent means all of them. */
+  readonly image_history?: number
 }
 
 /** A tool executed by the server on the worker's behalf. */

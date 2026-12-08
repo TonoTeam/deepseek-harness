@@ -6,9 +6,10 @@ import { setTimeout as delay } from 'node:timers/promises'
 import type { Context } from '@deepseek-ai/cordis'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { AttachmentStore, ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
+import type { ImageOffloadTarget } from '@deepseek-ai/dsh-compaction-image-offload/projection'
 import { HarnessError } from '@deepseek-ai/dsh-error'
 import { createUserMessage, ReasoningEffortId, type ImageBlock, type UserMessage } from '@deepseek-ai/dsh-llm'
-import { SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, interruptedTurnClosers, type SessionEvent } from '@deepseek-ai/dsh-session'
+import { SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, interruptedTurnClosers, type Session, type SessionEvent, type SessionSeq } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
   WorkerApiError, type Assignment, type GatewayTool, type JsonSchemaNode, type JsonSchemaObject, type SeedRef, type TranscriptItem,
@@ -191,6 +192,48 @@ const DRAFT_INTERVAL_MS = 100
  * an interrupted run may keep going.
  */
 const HEARTBEAT_MS = 1000
+
+/**
+ * Keep the model's view of the conversation's images within `limit`, counting the `incoming` images of the turn about
+ * to start: when they would exceed it, the oldest images of the history become a line of text naming them (a durable
+ * `image/offload` decision, the one an over-budget model route asks for, so replays and later attempts see the same).
+ * It drops down to half the window at once, so the conversation's cached prefix changes once per half window of new
+ * images rather than on every one. The turn's own images are never dropped here.
+ */
+function offloadBeyondWindow(session: Session, limit: number, incoming: number): void {
+  type Seen = { seq: SessionSeq; indexes: number[] }
+  const retained: Seen[] = []
+  let count = 0
+  for (const seq of session.surface.nodes) {
+    // The same reads the image offload plugin makes; the surface nodes index the durable log.
+    // oxlint-disable-next-line typescript/no-deprecated
+    const event = session.eventAt(seq)
+    if (event === undefined || (event.type !== 'user/message' && event.type !== 'tool/result')) continue
+    const message = session.deriveEventMessage(event)
+    if (message === null) continue
+    const indexes: number[] = []
+    let index = 0
+    for (const block of message.content) {
+      if (block.type !== 'image') continue
+      if (block.offloaded !== true) indexes.push(index)
+      index += 1
+    }
+    if (indexes.length > 0) {
+      retained.push({ seq, indexes })
+      count += indexes.length
+    }
+  }
+  if (count + incoming <= limit) return
+  let drop = count - Math.max(0, Math.ceil(limit / 2) - incoming)
+  const targets: ImageOffloadTarget[] = []
+  for (const { seq, indexes } of retained) {
+    if (drop <= 0) break
+    const taken = indexes.slice(0, drop)
+    drop -= taken.length
+    targets.push({ seq, imageIndexes: taken })
+  }
+  if (targets.length > 0) session.append('image/offload', { targets })
+}
 
 /** The streaming text of a turn, and a wake-up for its publisher when it grows. */
 interface Draft {
@@ -557,6 +600,11 @@ export class TonoWorker {
       try {
         run.agent = handle.agent
         if (run.cancelled) handle.agent.cancel({ kind: 'user' })
+        // A fresh turn keeps the agent's image window; a resumed one already made that decision.
+        const window = assignment.snapshot.image_history
+        if (window !== undefined && start.continuation === undefined) {
+          offloadBeyondWindow(handle.agent.session, window, assignment.input.images?.length ?? 0)
+        }
         // The messages of the next turns; none after a finish was refused for pending input, which is taken next.
         let texts: readonly UserContent[] = [first]
         for (;;) {
