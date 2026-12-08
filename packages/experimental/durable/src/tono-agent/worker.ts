@@ -181,6 +181,23 @@ const WAIT_NOTE = 'The tool you were waiting on (an external tool or the user\'s
 const LEDGER_OUTPUT_LIMIT = 4000
 /** Longest streaming draft sent to the server, in characters (the final result is not limited by this). */
 const DRAFT_LIMIT = 262_144
+/**
+ * Shortest time between two draft publishes. The first text of a turn goes out at once (a voice product starts
+ * speaking on it); later text is gathered for this long, since each publish rewrites the whole draft.
+ */
+const DRAFT_INTERVAL_MS = 100
+/**
+ * How often held leases are extended. Cancellation and steering reach the run on the reply, so this is also how long
+ * an interrupted run may keep going.
+ */
+const HEARTBEAT_MS = 1000
+
+/** The streaming text of a turn, and a wake-up for its publisher when it grows. */
+interface Draft {
+  text: string
+  reasoning: string
+  changed?: (() => void) | undefined
+}
 
 function shown(output: unknown): string {
   const text = JSON.stringify(output)
@@ -237,7 +254,7 @@ export class TonoWorker {
   readonly workerId: string
   private readonly stop = new AbortController()
   private readonly active = new Map<string, Active>()
-  private readonly drafts = new WeakMap<Agent, { text: string; reasoning: string }>()
+  private readonly drafts = new WeakMap<Agent, Draft>()
   private readonly stopStream: () => void
   private readonly loops: Promise<void>[]
 
@@ -258,6 +275,7 @@ export class TonoWorker {
       if (frame.type === 'chunk' && frame.chunk.type === 'reasoning-delta' && draft.reasoning.length < DRAFT_LIMIT) {
         draft.reasoning = (draft.reasoning + frame.chunk.text).slice(0, DRAFT_LIMIT)
       }
+      draft.changed?.()
     })
     // Durable progress for UIs: every tool call and result (runtime tools included) and each committed assistant
     // message, as `runtime.*` run events.
@@ -347,7 +365,7 @@ export class TonoWorker {
   private async heartbeatLoop(): Promise<void> {
     const { signal } = this.stop
     while (!signal.aborted) {
-      await delay(5000, undefined, { signal }).catch(() => {})
+      await delay(HEARTBEAT_MS, undefined, { signal }).catch(() => {})
       if (signal.aborted || this.active.size === 0) continue
       const runs = [...this.active.values()].map(run => ({ run_id: run.assignment.run_id, epoch: run.assignment.epoch }))
       try {
@@ -678,22 +696,29 @@ export class TonoWorker {
 
   private async turn(run: Active, agent: Agent, texts: readonly UserContent[]): Promise<void> {
     const { assignment } = run
-    const draft = { text: '', reasoning: '' }
+    const draft: Draft = { text: '', reasoning: '' }
     let published = { text: '', reasoning: '' }
     this.drafts.set(agent, draft)
     const watching = new AbortController()
+    const stopped = new Promise<void>((resolve) => {
+      watching.signal.addEventListener('abort', () => { resolve() }, { once: true })
+    })
     const publishing = (async () => {
       while (!watching.signal.aborted) {
-        if (draft.text !== published.text || draft.reasoning !== published.reasoning) {
-          const current = { ...draft }
-          try {
-            await this.client.draft(assignment.run_id, assignment.epoch, assignment.attempt, current.text, current.reasoning)
-            published = current
-          } catch (error) {
-            this.ctx.logger.debug('TonoAgent draft publish failed.', error)
-          }
+        if (draft.text === published.text && draft.reasoning === published.reasoning) {
+          // Nothing new: wait for the next text, and publish it as soon as it comes.
+          await Promise.race([new Promise<void>((resolve) => { draft.changed = resolve }), stopped])
+          draft.changed = undefined
+          continue
         }
-        await delay(250, undefined, { signal: watching.signal }).catch(() => {})
+        const current = { text: draft.text, reasoning: draft.reasoning }
+        try {
+          await this.client.draft(assignment.run_id, assignment.epoch, assignment.attempt, current.text, current.reasoning)
+          published = current
+        } catch (error) {
+          this.ctx.logger.debug('TonoAgent draft publish failed.', error)
+        }
+        await delay(DRAFT_INTERVAL_MS, undefined, { signal: watching.signal }).catch(() => {})
       }
     })()
     try {
