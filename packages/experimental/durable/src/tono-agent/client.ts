@@ -14,6 +14,8 @@ export interface Assignment {
     readonly files?: readonly string[]
     /** Uploads (`upl_…`) the model sees with the text, in order. */
     readonly images?: readonly string[]
+    /** Context the caller assembled: `system` joins the system prompt, `turn` goes before the input text. */
+    readonly context?: { readonly system?: string; readonly turn?: string }
   }
   readonly snapshot: Snapshot
   readonly previous_runtime_sessions: readonly string[]

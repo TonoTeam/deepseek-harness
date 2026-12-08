@@ -20,7 +20,7 @@ import type { ServerPersistence } from './persistence.ts'
 type UserContent = UserMessage['content']
 
 type PromptSections = {
-  section(section: { name: string; text: string; order: number; interpolate?: boolean }): () => void
+  section(section: { name: string; text: string; order: number; interpolate?: boolean; replacement?: string }): () => void
 }
 
 export interface TonoWorkerOptions {
@@ -87,8 +87,8 @@ function transcript(events: readonly SessionEvent[]): TranscriptItem[] {
     if (event.type === 'user/message') {
       const message = event.data
       if (message.source.kind !== 'user') continue
-      // What the user said: without the task receipts the server put in front of it.
-      const text = blockText(message.content.filter(block => block.type !== 'text' || !block.text.startsWith(TASK_NOTE_PREFIX)), 'text')
+      // What the user said: without the task receipts and app context put in front of it.
+      const text = blockText(message.content.filter(block => !injected(block)), 'text')
       const images = imageRefs(message.content).map(ref => ({ media_type: ref.mediaType, width: ref.width, height: ref.height }))
       // Resume notes are the worker's own, not the user's.
       if (text === '' || text.startsWith(RESUME_NOTE) || text.startsWith(WAIT_NOTE)) continue
@@ -154,6 +154,24 @@ interface Start {
 
 /** How the server starts a background task's receipt (a note, not something the user said). */
 const TASK_NOTE_PREFIX = '[Background task finished]'
+/** How the caller's per-turn context starts in the opening user message (not something the user said). */
+const TURN_CONTEXT_PREFIX = '[Context from the app]'
+
+/** A text block the worker or server put into a user message, not the user's own words. */
+function injected(block: { type: string; text?: string }): boolean {
+  return block.type === 'text' && typeof block.text === 'string'
+    && (block.text.startsWith(TASK_NOTE_PREFIX) || block.text.startsWith(TURN_CONTEXT_PREFIX))
+}
+
+/** The last per-turn context block the conversation already holds, if any. */
+function lastTurnContext(events: readonly SessionEvent[]): string | undefined {
+  for (const event of [...events].reverse()) {
+    if (event.type !== 'user/message') continue
+    const block = event.data.content.find(b => b.type === 'text' && b.text.startsWith(TURN_CONTEXT_PREFIX))
+    if (block !== undefined && block.type === 'text') return block.text
+  }
+  return undefined
+}
 
 const RESUME_NOTE = 'The previous attempt at this task was interrupted (the worker running it stopped). Everything above '
   + 'is preserved: your earlier messages and the tool results that were recorded. Continue the same task from where it '
@@ -486,10 +504,17 @@ export class TonoWorker {
     // Images the conversation already showed the model must be in this worker's store before the agent replays them.
     await this.restoreImages(assignment.run_id, start.events)
     // A fresh turn shows the run's images with its text; a resumed one already has them in its events.
-    // Receipts of background tasks come first, in the same message, so they belong to this turn.
+    // Receipts of background tasks come first, in the same message, so they belong to this turn; then the app's
+    // context for this turn, unless the conversation already holds the very same text.
     const notes: UserContent = (assignment.notes ?? []).map(text => ({ type: 'text', text }))
+    const turnContext = assignment.input.context?.turn === undefined
+      ? undefined
+      : `${TURN_CONTEXT_PREFIX}\n${assignment.input.context.turn}`
+    const context: UserContent = turnContext === undefined || lastTurnContext(start.events) === turnContext
+      ? []
+      : [{ type: 'text', text: turnContext }]
     const first: UserContent = start.continuation === undefined
-      ? [...notes, { type: 'text', text: prompt(assignment) }, ...await this.admitImages(run)]
+      ? [...notes, ...context, { type: 'text', text: prompt(assignment) }, ...await this.admitImages(run)]
       : [{ type: 'text', text: start.continuation }]
     const sessionId = SessionId(`tono-${assignment.run_id}-${assignment.attempt}`)
     // The agent's own effort wins over the worker's default.
@@ -560,10 +585,18 @@ export class TonoWorker {
     const { snapshot } = run.assignment
     agentCtx.tools.restrict({ allow: [...snapshot.runtime_tools] })
     for (const tool of snapshot.gateway_tools) this.registerGateway(agentCtx, run, tool)
+    const prompts = (agentCtx as unknown as { systemPrompt?: PromptSections }).systemPrompt
     if (snapshot.persona.trim() !== '') {
-      const prompts = (agentCtx as unknown as { systemPrompt?: PromptSections }).systemPrompt
       if (prompts === undefined) throw new Error('dsh-system-prompt is required for preset personas')
       agentCtx.effect(() => prompts.section({ name: 'tono-agent:persona', text: snapshot.persona, order: 5, interpolate: false }))
+    }
+    // The caller's stable context follows the persona. DSH sends a section once per conversation and later only
+    // changed text, so an unchanged profile keeps the prompt prefix cached.
+    const system = run.assignment.input.context?.system
+    if (system !== undefined && system.trim() !== '') {
+      if (prompts === undefined) throw new Error('dsh-system-prompt is required for run context')
+      agentCtx.effect(() => prompts.section({ name: 'tono-agent:context', text: system, order: 6, interpolate: false,
+        replacement: 'The app updated this context; it replaces the earlier version:' }))
     }
   }
 
