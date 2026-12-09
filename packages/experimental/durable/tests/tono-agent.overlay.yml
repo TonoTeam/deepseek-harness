@@ -78,10 +78,18 @@
               supportsStore: false
               supportsDeveloperRole: false
               supportsUsageInStreaming: true
+              # The reasoning wire format the model gateway reads; the gateway applies the run's frozen effort anyway.
+              thinkingFormat: deepseek
             models:
               - id: tono-selected
                 name: Run-selected model
                 contextWindow: 131072
                 maxTokens: 32768
+                # The efforts dsh-api lets an account select (resident_model EFFORTS); the run asks for one of them.
+                reasoningEfforts:
+                  off: null
+                  low: low
+                  high: high
+                  max: max
     - id: tono-agent-worker
       name: '../src/tono-agent/index.ts'
