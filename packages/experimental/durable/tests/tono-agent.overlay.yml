@@ -50,5 +50,11 @@
       config:
         fetch: true
         searchTimeoutMs: 60000
+    # todo_write: offered only to presets that list it in runtime_tools (the worker restricts per run). The list
+    # lives in the run's session and starts empty each turn, as in DSH itself.
+    - id: tool-todo
+      name: '@deepseek-ai/dsh-tool-todo'
+      config:
+        allowParallelInProgress: false
     - id: tono-agent-worker
       name: '../src/tono-agent/index.ts'
