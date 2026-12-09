@@ -41,6 +41,8 @@ export interface Snapshot {
   readonly reasoning_effort?: string
   /** Most images the model sees in the conversation, the latest ones; absent means all of them. */
   readonly image_history?: number
+  /** `relay`: the run asked for a model, and its model calls go through the server's relay to its model proxy. */
+  readonly model_route?: string
 }
 
 /** A tool executed by the server on the worker's behalf. */

@@ -14,6 +14,7 @@ import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
   WorkerApiError, type Assignment, type GatewayTool, type JsonSchemaNode, type JsonSchemaObject, type SeedRef, type TranscriptItem,
   type WorkerClient,
+  type Snapshot,
 } from './client.ts'
 import type { ServerPersistence } from './persistence.ts'
 
@@ -151,6 +152,16 @@ interface Start {
   readonly base?: SeedRef | undefined
   /** Set when resuming: the message that continues the interrupted turn instead of the run's input. */
   readonly continuation?: string | undefined
+}
+
+/** The pi-ai route (tests/tono-agent.overlay.yml) that reaches the server's model relay, and the one alias it serves.
+ * The route key is pi-ai's OpenRouter vendor only so that requests carry `x-session-id`; it points at the relay. */
+const RELAY_PROVIDER = 'openrouter'
+const RELAY_MODEL = 'tono-selected'
+
+/** Whether a run's model calls go through its agent's model proxy (the server's `model_route`). */
+function relayed(snapshot: Snapshot): boolean {
+  return snapshot.model_route === 'relay'
 }
 
 /** How the server starts a background task's receipt (a note, not something the user said). */
@@ -590,8 +601,11 @@ export class TonoWorker {
         sessionId,
         ...(start.events.length > 0 ? { seed: start.events } : {}),
         agentOptions: {
-          provider: this.options.provider,
-          model: assignment.snapshot.model ?? this.options.model,
+          // A run that asked for a model goes through the server's relay, which puts the run's model in the body
+          // and signs the call for this run; every other run uses the worker's own provider.
+          ...(relayed(assignment.snapshot)
+            ? { provider: RELAY_PROVIDER, model: RELAY_MODEL }
+            : { provider: this.options.provider, model: assignment.snapshot.model ?? this.options.model }),
           ...(effort === undefined ? {} : { reasoningEffort: effort }),
         },
         signal,
