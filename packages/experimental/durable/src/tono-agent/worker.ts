@@ -593,6 +593,11 @@ export class TonoWorker {
     const effort = assignment.snapshot.reasoning_effort === undefined
       ? this.options.reasoningEffort
       : ReasoningEffortId(assignment.snapshot.reasoning_effort)
+    // A run that asked for a model goes through the server's relay, which puts the run's model in the body and signs
+    // the call for this run; every other run uses the worker's own provider.
+    const route = relayed(assignment.snapshot)
+      ? { provider: RELAY_PROVIDER, model: RELAY_MODEL }
+      : { provider: this.options.provider, model: assignment.snapshot.model ?? this.options.model }
     const unbind = this.persistence.bind(sessionId, { runId: assignment.run_id, epoch: assignment.epoch, seed: start.base })
     const runSignal = new AbortController()
     const signal = AbortSignal.any([this.stop.signal, runSignal.signal])
@@ -600,16 +605,19 @@ export class TonoWorker {
       const handle = await this.ctx.agents.create({
         sessionId,
         ...(start.events.length > 0 ? { seed: start.events } : {}),
-        agentOptions: {
-          // A run that asked for a model goes through the server's relay, which puts the run's model in the body
-          // and signs the call for this run; every other run uses the worker's own provider.
-          ...(relayed(assignment.snapshot)
-            ? { provider: RELAY_PROVIDER, model: RELAY_MODEL }
-            : { provider: this.options.provider, model: assignment.snapshot.model ?? this.options.model }),
-          ...(effort === undefined ? {} : { reasoningEffort: effort }),
-        },
+        agentOptions: { ...route, ...(effort === undefined ? {} : { reasoningEffort: effort }) },
         signal,
-        setup: (agentCtx) => { this.compose(agentCtx, run) },
+        setup: (agentCtx, agent) => {
+          this.compose(agentCtx, run)
+          // agentOptions only stand in until the session records a selection, and the seed carries the previous
+          // run's: select this run's route explicitly (as the agent loop's configured start does), or a run after a
+          // relayed one would call the relay without a model and a run asking for a model would silently skip it.
+          const previous = agent.model.current()
+          const keep = effort === undefined && previous?.provider === route.provider && previous.model === route.model
+            ? previous.reasoningEffort
+            : effort
+          agent.model.select({ ...route, ...(keep === undefined ? {} : { reasoningEffort: keep }) })
+        },
       })
       try {
         run.agent = handle.agent
