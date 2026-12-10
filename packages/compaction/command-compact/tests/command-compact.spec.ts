@@ -11,6 +11,7 @@ import {
   type CompactionResult,
   type CompactionTrigger,
   type ManualCompactAgentContext,
+  type ManualCompactOptions,
 } from '@deepseek-ai/dsh-compaction'
 import { Session, SessionId, SessionSeq } from '@deepseek-ai/dsh-session'
 import * as commandCompact from '@deepseek-ai/dsh-command-compact'
@@ -32,7 +33,7 @@ class StubCompactionEngine extends CompactionEngine {
   result: CompactionResult | null = RESULT
   failure: unknown
   operation: (() => Promise<CompactionResult | null>) | undefined
-  calls: { agent: ManualCompactAgentContext; signal: AbortSignal }[] = []
+  calls: { agent: ManualCompactAgentContext; signal: AbortSignal; options?: ManualCompactOptions }[] = []
 
   override compactIfNeeded(
     _agent: CompactionAgentContext,
@@ -50,8 +51,9 @@ class StubCompactionEngine extends CompactionEngine {
     agent: ManualCompactAgentContext,
     signal: AbortSignal,
     sourceCommandId?: Parameters<CompactionEngine['compactNow']>[2],
+    options?: ManualCompactOptions,
   ): Promise<CompactionResult | null> {
-    this.calls.push({ agent, signal })
+    this.calls.push({ agent, signal, ...options === undefined ? {} : { options } })
     if (this.operation !== undefined) return this.operation()
     return this.failure === undefined
       ? Promise.resolve(this.result === null ? null : this.appendResult(agent, this.result, sourceCommandId))
@@ -154,7 +156,7 @@ function expectLastLifecycle(
 }
 
 describe('@deepseek-ai/dsh-command-compact registration', () => {
-  it('registers one argument-free command with Loader-safe exports and disposes it', async () => {
+  it('registers one compact command with Loader-safe exports and disposes it', async () => {
     const test = await harness()
     expect(commandCompact.name).toBe('command-compact')
     expect(commandCompact.inject).toEqual(['commands', 'compaction'])
@@ -196,13 +198,20 @@ describe('/compact human command', () => {
     })
     expect(empty.commandId).toBe(expectLastLifecycle(test, '', empty.result))
 
-    const rejected = await run(test, ' now')
+    const retained = await run(test, ' 80000')
+    expect(retained.result).toEqual(empty.result)
+    expect(test.compact.calls.at(-1)?.options).toEqual({ retainTokens: 80_000 })
+  })
+
+  it.each([' now', ' -1', ' 1.5', ' 1e5', ' 80000 tokens', ' 9007199254740992'])('rejects suffix %s', async (suffix) => {
+    const test = await harness()
+    const rejected = await run(test, suffix)
     expect(rejected.result).toEqual({
       kind: 'error',
-      text: 'Usage: /compact (no arguments)',
+      text: 'Usage: /compact [retain_tokens]',
     })
-    expect(rejected.commandId).toBe(expectLastLifecycle(test, ' now', rejected.result))
-    expect(test.compact.calls).toHaveLength(1)
+    expect(rejected.commandId).toBe(expectLastLifecycle(test, suffix, rejected.result))
+    expect(test.compact.calls).toHaveLength(0)
   })
 
   it.each([

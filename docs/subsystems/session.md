@@ -872,6 +872,13 @@ inspect( sessionId: SessionId, signal?: AbortSignal, ): Promise<SessionInspectio
 @Remote('selectModel') selectModel(request: SessionSelectModelRequest): Promise<SessionSelectModelValue>
 
 /**
+ * Select this Session's model without saving it as the Host default.
+ * @param request - Session identity, model, and optional request binding and limits.
+ * @returns the installed Session model and request ID when a binding was supplied.
+ */
+@Remote('selectModelForSession') selectModelForSession(request: SessionScopedModelRequest): Promise<SessionScopedModelValue>
+
+/**
  * Select the first available account model after login when no provider API key is configured.
  * @returns after saving the first available model or retaining the existing default.
  */
@@ -957,6 +964,13 @@ workspaceDesktop(): { name: string; available: boolean; fileManager: 'finder' | 
  * @returns acknowledgement that cancellation was requested.
  */
 @Remote('cancel') cancel(request: SessionCancelRequest): SessionCancelValue
+
+/**
+ * Read the current log cut of one resident Session without loading or promoting it.
+ * @param request - exact Session identity.
+ * @returns attached instance identity and inclusive log cut, or resident false.
+ */
+@Remote('head') head(request: SessionHeadRequest): SessionHeadValue
 
 /**
  * Read one cold-safe, message-aligned Session history page.
