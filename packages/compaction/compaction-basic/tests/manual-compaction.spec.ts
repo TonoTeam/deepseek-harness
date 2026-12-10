@@ -431,6 +431,28 @@ describe('compactNow through the real loop', () => {
 })
 
 describe('compactNow transaction and failure classification', () => {
+  it('keeps the requested recent tail and skips maintenance for invalid budgets', async () => {
+    const { ctx, compact } = detachedService()
+    const session = closedConversation(4)
+    const reserve = vi.fn(() => () => undefined)
+    const agent = fakeAgent(session, reserve)
+    const nodes = ctx.tokenMeter.measure(session).nodes
+    for (const retainTokens of [-1, 1.5, NaN, Infinity, Number.MAX_SAFE_INTEGER + 1]) {
+      expect(() => compact.compactNow(agent, SIGNAL, undefined, { retainTokens })).toThrow(TypeError)
+    }
+    expect(reserve).not.toHaveBeenCalled()
+    const tokens = nodes.reduce((sum, node) => sum + node.tokens, 0)
+    expect(await compact.compactNow(agent, SIGNAL, undefined, { retainTokens: tokens })).toBeNull()
+    expect(compactEvents(session)).toEqual([])
+    expect(compact.calls).toHaveLength(0)
+    const tail = nodes.slice(4)
+    const result = await compact.compactNow(agent, SIGNAL, undefined, {
+      retainTokens: tail.reduce((sum, node) => sum + node.tokens, 0),
+    })
+    expect(result?.shadowedSeqs).toEqual(nodes.slice(0, 4).map(node => node.seq))
+    expect(session.surface.nodes.slice(1)).toEqual(tail.map(node => node.seq))
+  })
+
   it('returns null without writing a bracket for history that cannot be compacted', async () => {
     const { compact } = detachedService()
     const session = Session.create(SessionId('empty'))

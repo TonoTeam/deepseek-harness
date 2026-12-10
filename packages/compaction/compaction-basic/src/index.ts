@@ -7,7 +7,7 @@
 import { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { CompactionEngine, ManualCompactionError } from '@deepseek-ai/dsh-compaction'
-import type { CompactionResult, CompactionTrigger } from '@deepseek-ai/dsh-compaction'
+import type { CompactionResult, CompactionTrigger, ManualCompactOptions } from '@deepseek-ai/dsh-compaction'
 import type { Session, SessionSeq } from '@deepseek-ai/dsh-session'
 import { CONTEXT_WINDOW_EXCEEDED_CODE, modelRequestScope, ordinaryModelConfig } from '@deepseek-ai/dsh-llm'
 import type { LlmCallConfig } from '@deepseek-ai/dsh-llm'
@@ -379,14 +379,20 @@ export class BasicCompactionEngine extends CompactionEngine {
    * @param agent - idle agent whose next-turn admission this call reserves.
    * @param signal - cancellation scoped to this compaction request.
    * @param sourceCommandId - initiating command identity for presentation correlation.
+   * @param options - recent token budget to keep verbatim, rounded up to a balanced message boundary.
    * @returns the committed result, or `null` when no safe useful range exists.
    */
   override compactNow(
     agent: Agent,
     signal: AbortSignal,
     sourceCommandId?: CommandId,
+    options: ManualCompactOptions = {},
   ): Promise<CompactionResult | null> {
     signal.throwIfAborted()
+    const { retainTokens = 0 } = options
+    if (!Number.isSafeInteger(retainTokens) || retainTokens < 0) {
+      throw new TypeError('retainTokens must be a non-negative safe integer')
+    }
     try {
       return agent.runMaintenance(async (agentSignal) => {
         const operationSignal = AbortSignal.any([agentSignal, signal])
@@ -395,7 +401,7 @@ export class BasicCompactionEngine extends CompactionEngine {
           const range = selectCompactableRange(
             agent.session,
             this.ctx.tokenMeter.measure(agent.session),
-            0,
+            retainTokens,
           )
           if (range === null) return null
           return await compactSurfaceRegion(
