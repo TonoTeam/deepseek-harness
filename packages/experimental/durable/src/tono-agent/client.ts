@@ -51,6 +51,16 @@ export interface GatewayTool {
   readonly description: string
   readonly parameters: JsonSchemaObject
   readonly replay: 'safe' | 'idempotent' | 'never'
+  /** The server shows this tool's arguments to its subscribers while the model writes them (`tool.draft`). */
+  readonly stream_arguments?: boolean
+}
+
+/** The tool call the model is writing now, as a streaming draft sends it. */
+export interface ToolDraft {
+  readonly call_id: string
+  readonly name: string
+  /** The arguments' raw JSON text so far. */
+  readonly arguments: string
 }
 
 /** One JSON Schema node of a gateway tool's parameters (the subset DSH accepts). */
@@ -292,9 +302,13 @@ export class WorkerClient {
       { epoch, first_seq: firstSeq, events })
   }
 
-  draft(runId: string, epoch: number, attempt: number, text: string, reasoning?: string): Promise<void> {
-    return this.request('POST', `/internal/worker/v1/runs/${runId}/draft`,
-      { epoch, attempt, text, ...(reasoning === undefined || reasoning === '' ? {} : { reasoning }) })
+  /** Publish the attempt's streaming draft; `tool` absent clears the server's tool draft. */
+  draft(runId: string, epoch: number, attempt: number, text: string, reasoning?: string, tool?: ToolDraft): Promise<void> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/draft`, {
+      epoch, attempt, text,
+      ...(reasoning === undefined || reasoning === '' ? {} : { reasoning }),
+      ...(tool === undefined ? {} : { tool }),
+    })
   }
 
   emit(runId: string, epoch: number, type: string, data: unknown): Promise<unknown> {

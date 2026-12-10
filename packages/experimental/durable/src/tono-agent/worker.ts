@@ -13,7 +13,7 @@ import { SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, interruptedTurnClose
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
   WorkerApiError, type Assignment, type GatewayTool, type JsonSchemaNode, type JsonSchemaObject, type SeedRef, type TranscriptItem,
-  type ToolCallResult, type WorkerClient,
+  type ToolCallResult, type ToolDraft, type WorkerClient,
   type Snapshot,
 } from './client.ts'
 import type { ServerPersistence } from './persistence.ts'
@@ -246,6 +246,22 @@ const LEDGER_OUTPUT_LIMIT = 4000
 /** Longest streaming draft sent to the server, in characters (the final result is not limited by this). */
 const DRAFT_LIMIT = 262_144
 /**
+ * Longest streaming tool arguments sent to the server, in characters, as the server keeps them: above a 256 KiB
+ * `stage_frame` payload, since the raw JSON text carries escapes (the call itself is not limited by this).
+ */
+const TOOL_DRAFT_LIMIT = 524_288
+/** Extra wait between draft publishes per KiB of streaming tool arguments, since each publish resends them whole. */
+const TOOL_DRAFT_MS_PER_KIB = 1
+/** Longest wait between two draft publishes. */
+const DRAFT_INTERVAL_MAX_MS = 1000
+
+/** `text` cut to `limit` UTF-16 units, never between the halves of a surrogate pair. */
+function cut(text: string, limit: number): string {
+  if (text.length <= limit) return text
+  const end = text.charCodeAt(limit - 1) >= 0xD800 && text.charCodeAt(limit - 1) <= 0xDBFF ? limit - 1 : limit
+  return text.slice(0, end)
+}
+/**
  * Shortest time between two draft publishes. The first text of a turn goes out at once (a voice product starts
  * speaking on it); later text is gathered for this long, since each publish rewrites the whole draft.
  */
@@ -310,6 +326,12 @@ function offloadBeyondWindow(session: Session, limit: number, incoming: number):
 interface Draft {
   text: string
   reasoning: string
+  /** The tools whose arguments stream (`stream_arguments`), by name. */
+  readonly streaming: ReadonlySet<string>
+  /** Calls to those tools being written, by stream block index (deltas of several blocks may interleave). */
+  readonly calls: Map<number, { call_id: string; name: string; arguments: string }>
+  /** The call whose arguments grew last: the one the draft shows. */
+  tool?: { call_id: string; name: string; arguments: string } | undefined
   changed?: (() => void) | undefined
 }
 
@@ -386,10 +408,33 @@ export class TonoWorker {
     const stopDrafts = ctx.on('agent/assistant-stream', ({ agent, frame }) => {
       const draft = this.drafts.get(agent)
       if (draft === undefined) return
-      if (frame.type === 'start') {
-        draft.text = ''
-        draft.reasoning = ''
+      if (frame.type === 'start' || frame.type === 'end') {
+        // A new model attempt starts over; an ended one (finished or abandoned) writes no more arguments.
+        if (frame.type === 'start') {
+          draft.text = ''
+          draft.reasoning = ''
+        }
+        draft.calls.clear()
+        draft.tool = undefined
       }
+      if (frame.type === 'chunk' && frame.chunk.type === 'tool-call-delta') {
+        const { chunk } = frame
+        let call = draft.calls.get(chunk.index)
+        // The first delta of a call names its tool; a call to a tool that does not stream is never tracked, nor one
+        // whose id the server would refuse (a refused publish would hold back the text draft too).
+        if (call === undefined && chunk.name !== undefined && draft.streaming.has(chunk.name)
+          && chunk.id !== '' && Buffer.byteLength(chunk.id) <= 256 && Buffer.byteLength(chunk.name) <= 128) {
+          call = { call_id: chunk.id, name: chunk.name, arguments: '' }
+          draft.calls.set(chunk.index, call)
+        }
+        if (call !== undefined && call.arguments.length < TOOL_DRAFT_LIMIT) {
+          call.arguments = cut(call.arguments + chunk.argumentsDelta, TOOL_DRAFT_LIMIT)
+          draft.tool = call
+        }
+      }
+      // A complete call writes no more arguments. Its draft stays, so its last arguments are still published: the
+      // server drops it once the call is made, and the attempt's `end` clears it here.
+      if (frame.type === 'chunk' && frame.chunk.type === 'block-end') draft.calls.delete(frame.chunk.index)
       // Keep the beginning: clients render a streaming draft from its start (the server keeps the same prefix).
       if (frame.type === 'chunk' && frame.chunk.type === 'text-delta' && draft.text.length < DRAFT_LIMIT) {
         draft.text = (draft.text + frame.chunk.text).slice(0, DRAFT_LIMIT)
@@ -975,8 +1020,11 @@ export class TonoWorker {
 
   private async turn(run: Active, agent: Agent, texts: readonly UserContent[]): Promise<void> {
     const { assignment } = run
-    const draft: Draft = { text: '', reasoning: '' }
-    let published = { text: '', reasoning: '' }
+    const streaming = new Set(assignment.snapshot.gateway_tools.flatMap(tool => tool.stream_arguments === true ? [tool.name] : []))
+    const draft: Draft = { text: '', reasoning: '', streaming, calls: new Map() }
+    let published: { text: string; reasoning: string; tool: ToolDraft | undefined } = { text: '', reasoning: '', tool: undefined }
+    const sameTool = (a: ToolDraft | undefined, b: ToolDraft | undefined): boolean =>
+      a === b || (a !== undefined && b !== undefined && a.call_id === b.call_id && a.arguments === b.arguments)
     this.drafts.set(agent, draft)
     const watching = new AbortController()
     const stopped = new Promise<void>((resolve) => {
@@ -984,20 +1032,24 @@ export class TonoWorker {
     })
     const publishing = (async () => {
       while (!watching.signal.aborted) {
-        if (draft.text === published.text && draft.reasoning === published.reasoning) {
+        if (draft.text === published.text && draft.reasoning === published.reasoning && sameTool(draft.tool, published.tool)) {
           // Nothing new: wait for the next text, and publish it as soon as it comes.
           await Promise.race([new Promise<void>((resolve) => { draft.changed = resolve }), stopped])
           draft.changed = undefined
           continue
         }
-        const current = { text: draft.text, reasoning: draft.reasoning }
+        // A copy: the call keeps growing while this publish is under way.
+        const tool = draft.tool === undefined ? undefined : { ...draft.tool }
+        const current = { text: draft.text, reasoning: draft.reasoning, tool }
         try {
-          await this.client.draft(assignment.run_id, assignment.epoch, assignment.attempt, current.text, current.reasoning)
+          await this.client.draft(assignment.run_id, assignment.epoch, assignment.attempt, current.text, current.reasoning, tool)
           published = current
         } catch (error) {
           this.ctx.logger.debug('TonoAgent draft publish failed.', error)
         }
-        await delay(DRAFT_INTERVAL_MS, undefined, { signal: watching.signal }).catch(() => {})
+        const interval = Math.min(DRAFT_INTERVAL_MAX_MS,
+          DRAFT_INTERVAL_MS + Math.floor((tool?.arguments.length ?? 0) / 1024) * TOOL_DRAFT_MS_PER_KIB)
+        await delay(interval, undefined, { signal: watching.signal }).catch(() => {})
       }
     })()
     try {
