@@ -104,6 +104,25 @@ export interface SeedRef {
   readonly count: number
 }
 
+/**
+ * What a gateway call came to: its result; `suspended` (the run was suspended on it and this attempt ends); or
+ * `pending` (a remote MCP call still running: the worker parks the run and hears the result with a heartbeat).
+ */
+export interface ToolCallResult {
+  readonly ok: boolean
+  readonly output: unknown
+  readonly suspended?: boolean
+  readonly pending?: boolean
+}
+
+/** The result of a call a parked run waits on, from a heartbeat. */
+export interface SettledCall {
+  readonly run_id: string
+  readonly call_id: string
+  readonly ok: boolean
+  readonly output: unknown
+}
+
 /** A gateway tool call as recorded in the run's ledger. */
 export interface ToolStep {
   readonly call_id: string
@@ -228,11 +247,14 @@ export class WorkerClient {
       { retry: true, timeoutMs: waitMs + 30_000, signal })
   }
 
-  /** `steering`: held runs with steering input waiting (older servers omit it). */
+  /**
+   * `steering`: held runs with steering input waiting (older servers omit it). `pending` lists the calls a parked
+   * run waits on; `settled` carries the results of those that ended.
+   */
   heartbeat(
     workerId: string,
-    runs: { run_id: string; epoch: number }[],
-  ): Promise<{ lost: string[]; cancel: string[]; steering?: string[] }> {
+    runs: { run_id: string; epoch: number; pending?: string[] }[],
+  ): Promise<{ lost: string[]; cancel: string[]; steering?: string[]; settled?: SettledCall[] }> {
     return this.request('POST', '/internal/worker/v1/heartbeat', { worker_id: workerId, runs }, { retry: true })
   }
 
@@ -286,9 +308,19 @@ export class WorkerClient {
     tool: string,
     args: unknown,
     signal: AbortSignal,
-  ): Promise<{ ok: boolean; output: unknown; suspended?: boolean }> {
+    parkAfterMs?: number,
+  ): Promise<ToolCallResult> {
     return this.request('POST', `/internal/worker/v1/runs/${runId}/tools/${encodeURIComponent(callId)}`,
-      { epoch, tool, args }, { timeoutMs: 15 * 60_000, signal })
+      { epoch, tool, args, ...(parkAfterMs === undefined ? {} : { park_after_ms: parkAfterMs }) },
+      { timeoutMs: 15 * 60_000, signal })
+  }
+
+  /**
+   * Give up a run parked on a remote MCP call: the server suspends the run on it (`suspended`), or hands back the
+   * call's result if it already ended. Not retried: a repeat after the run suspended is refused.
+   */
+  suspendTool(runId: string, epoch: number, callId: string): Promise<ToolCallResult> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/tools/${encodeURIComponent(callId)}/suspend`, { epoch })
   }
 
   /**

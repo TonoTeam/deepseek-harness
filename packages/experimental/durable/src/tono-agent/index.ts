@@ -28,6 +28,11 @@ const settings = z.object({
   TONO_AGENT_MODEL: z.string().default('deepseek-flash'),
   TONO_AGENT_REASONING_EFFORT: z.string().optional(),
   TONO_AGENT_ATTRIBUTION_HEADERS: z.enum(['0', '1', 'false', 'true']).default('0'),
+  // Parking: a remote MCP call still running after PARK_AFTER_MS (0: never park) leaves its run waiting in memory
+  // without a slot, for at most PARK_SECS; at most MAX_PARKED runs (default 4 per slot) wait so at once.
+  TONO_AGENT_WORKER_PARK_AFTER_MS: z.coerce.number().int().min(0).max(60_000).default(2000),
+  TONO_AGENT_WORKER_PARK_SECS: z.coerce.number().int().min(1).max(86_400).default(120),
+  TONO_AGENT_WORKER_MAX_PARKED: z.coerce.number().int().min(0).max(4096).optional(),
 })
 
 /** The part of `deepseekLlmApiExtensions` the worker uses (the service is not a dependency of this package). */
@@ -45,6 +50,9 @@ export async function apply(ctx: Context): Promise<void> {
     provider: config.TONO_AGENT_PROVIDER,
     model: config.TONO_AGENT_MODEL,
     reasoningEffort: config.TONO_AGENT_REASONING_EFFORT === undefined ? undefined : ReasoningEffortId(config.TONO_AGENT_REASONING_EFFORT),
+    parkAfterMs: config.TONO_AGENT_WORKER_PARK_AFTER_MS,
+    parkSecs: config.TONO_AGENT_WORKER_PARK_SECS,
+    maxParked: config.TONO_AGENT_WORKER_MAX_PARKED,
   })
   if (config.TONO_AGENT_ATTRIBUTION_HEADERS === '1' || config.TONO_AGENT_ATTRIBUTION_HEADERS === 'true') {
     ctx.inject(['deepseekLlmApiExtensions'], (child) => {
