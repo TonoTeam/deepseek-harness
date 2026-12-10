@@ -62,6 +62,12 @@ export interface JsonSchemaNode {
   readonly additionalProperties?: boolean
   readonly items?: JsonSchemaNode
   readonly enum?: readonly (string | number | boolean | null)[]
+  /** Bounds and default: DSH's parameter spec cannot carry them, so the worker states them in the description. */
+  readonly minimum?: number
+  readonly maximum?: number
+  readonly minLength?: number
+  readonly maxLength?: number
+  readonly default?: unknown
 }
 
 /** The parameters object of a gateway tool. */

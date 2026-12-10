@@ -121,8 +121,30 @@ type ValueSpec = Record<string, unknown>
 type ParameterSpec = Record<string, ValueSpec>
 
 /** Convert one JSON Schema node into DSH's value spec, recursively (nested objects need explicit openness). */
+/** The bounds and default of a schema node, as words: DSH's parameter spec has no field for them, and a tool that
+ * refuses `limit: 50` against `maximum: 20` must still tell the model so before the call. */
+function constraints(schema: JsonSchemaNode): string | undefined {
+  const parts: string[] = []
+  const min = schema.minimum
+  const max = schema.maximum
+  if (min !== undefined && max !== undefined) parts.push(`${min} to ${max}`)
+  else if (min !== undefined) parts.push(`at least ${min}`)
+  else if (max !== undefined) parts.push(`at most ${max}`)
+  if (schema.minLength !== undefined && schema.maxLength !== undefined) {
+    parts.push(schema.minLength === schema.maxLength
+      ? `exactly ${schema.minLength} characters`
+      : `${schema.minLength} to ${schema.maxLength} characters`)
+  } else if (schema.minLength !== undefined) parts.push(`at least ${schema.minLength} characters`)
+  else if (schema.maxLength !== undefined) parts.push(`at most ${schema.maxLength} characters`)
+  if (schema.default !== undefined) parts.push(`default ${JSON.stringify(schema.default)}`)
+  return parts.length === 0 ? undefined : parts.join('; ')
+}
+
 function valueSpec(schema: JsonSchemaNode): ValueSpec {
-  const annotations = schema.description === undefined ? {} : { description: schema.description }
+  const bounds = constraints(schema)
+  const description = [schema.description, bounds === undefined ? undefined : `(${bounds})`]
+    .filter(part => part !== undefined && part !== '').join(' ')
+  const annotations = description === '' ? {} : { description }
   switch (schema.type) {
     case 'object':
       return { ...annotations, type: 'object', additionalProperties: schema.additionalProperties ?? true,
