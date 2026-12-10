@@ -595,7 +595,8 @@ export class TonoWorker {
       : ReasoningEffortId(assignment.snapshot.reasoning_effort)
     // A run that asked for a model goes through the server's relay, which puts the run's model in the body and signs
     // the call for this run; every other run uses the worker's own provider.
-    const route = relayed(assignment.snapshot)
+    const relay = relayed(assignment.snapshot)
+    const route = relay
       ? { provider: RELAY_PROVIDER, model: RELAY_MODEL }
       : { provider: this.options.provider, model: assignment.snapshot.model ?? this.options.model }
     const unbind = this.persistence.bind(sessionId, { runId: assignment.run_id, epoch: assignment.epoch, seed: start.base })
@@ -612,8 +613,11 @@ export class TonoWorker {
           // agentOptions only stand in until the session records a selection, and the seed carries the previous
           // run's: select this run's route explicitly (as the agent loop's configured start does), or a run after a
           // relayed one would call the relay without a model and a run asking for a model would silently skip it.
+          // The relay's one alias stands for whatever model each run selected, so a previous relayed run's effort
+          // belongs to another selection: only a worker route keeps the effort its session last used.
           const previous = agent.model.current()
-          const keep = effort === undefined && previous?.provider === route.provider && previous.model === route.model
+          const keep = effort === undefined && !relay
+            && previous?.provider === route.provider && previous.model === route.model
             ? previous.reasoningEffort
             : effort
           agent.model.select({ ...route, ...(keep === undefined ? {} : { reasoningEffort: keep }) })
