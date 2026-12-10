@@ -33,6 +33,10 @@ const settings = z.object({
   TONO_AGENT_WORKER_PARK_AFTER_MS: z.coerce.number().int().min(0).max(60_000).default(2000),
   TONO_AGENT_WORKER_PARK_SECS: z.coerce.number().int().min(1).max(86_400).default(120),
   TONO_AGENT_WORKER_MAX_PARKED: z.coerce.number().int().min(0).max(4096).optional(),
+  // Load: no new runs while the event loop was held up longer than MAX_LAG_MS in the last second (0: off) or the process uses more than
+  // MAX_MEMORY of its memory limit (the container's); 5 points above that, parked runs are suspended.
+  TONO_AGENT_WORKER_MAX_LAG_MS: z.coerce.number().int().min(0).max(60_000).default(250),
+  TONO_AGENT_WORKER_MAX_MEMORY: z.coerce.number().min(0.1).max(0.95).default(0.8),
 })
 
 /** The part of `deepseekLlmApiExtensions` the worker uses (the service is not a dependency of this package). */
@@ -53,6 +57,8 @@ export async function apply(ctx: Context): Promise<void> {
     parkAfterMs: config.TONO_AGENT_WORKER_PARK_AFTER_MS,
     parkSecs: config.TONO_AGENT_WORKER_PARK_SECS,
     maxParked: config.TONO_AGENT_WORKER_MAX_PARKED,
+    maxLagMs: config.TONO_AGENT_WORKER_MAX_LAG_MS,
+    maxMemory: config.TONO_AGENT_WORKER_MAX_MEMORY,
   })
   if (config.TONO_AGENT_ATTRIBUTION_HEADERS === '1' || config.TONO_AGENT_ATTRIBUTION_HEADERS === 'true') {
     ctx.inject(['deepseekLlmApiExtensions'], (child) => {

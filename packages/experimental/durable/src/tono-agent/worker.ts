@@ -16,6 +16,7 @@ import {
   type ToolCallResult, type ToolDraft, type WorkerClient,
   type Snapshot,
 } from './client.ts'
+import { admit, LoadMonitor, overloaded, shouldCool, type LoadSample } from './load.ts'
 import type { ServerPersistence } from './persistence.ts'
 
 /** The content of one user message the worker sends. */
@@ -41,10 +42,23 @@ export interface TonoWorkerOptions {
   readonly parkSecs?: number | undefined
   /** Most runs parked at once; past that a run is suspended at once instead. */
   readonly maxParked?: number | undefined
+  /** No new runs while the event loop was held up longer than this in the last second (ms); 0 turns it off. */
+  readonly maxLagMs?: number | undefined
+  /**
+   * No new runs while the process uses more than this share of its memory limit; 0.05 above it, parked runs are
+   * suspended to give memory back.
+   */
+  readonly maxMemory?: number | undefined
 }
 
 /** A call a parked run waits on. */
 interface Parked {
+  /** When asking for its cold path last failed (it is not asked again for a while to give memory back). */
+  coldFailedAt?: number | undefined
+  /** The run is gone (its cold path was refused): the heartbeat ends it. */
+  gone?: boolean | undefined
+  /** When the run parked on it. */
+  readonly since: number
   resolve(result: ToolCallResult): void
   reject(error: unknown): void
   /** Stop the waiter's timer and listener and forget it. */
@@ -277,6 +291,14 @@ const DEFAULT_PARK_AFTER_MS = 2000
 const DEFAULT_PARK_SECS = 120
 /** Parked runs allowed per slot. */
 const DEFAULT_PARKED_PER_SLOT = 4
+/** No new runs while the event loop was held up longer than this, by default. */
+const DEFAULT_MAX_LAG_MS = 250
+/** No new runs past this share of the memory limit, by default. */
+const DEFAULT_MAX_MEMORY = 0.8
+/** Load samples in a row over the cooling threshold before a parked run is suspended for memory. */
+const COOL_AFTER_SAMPLES = 3
+/** Least time between two parked runs suspended for memory. */
+const COOL_EVERY_MS = 10_000
 /** Wait before asking again for a cold path that failed. */
 const COLD_RETRY_MS = 5000
 
@@ -396,11 +418,20 @@ export class TonoWorker {
   /** Set while the worker stops: no more leasing. */
   private closing = false
   /** Wakes a lease loop that waits for a free slot (a run parked). */
-  private wakeLease?: () => void
+  private waiter?: (() => void) | undefined
+  /** A wake that came while the lease loop was not waiting. */
+  private woken = false
   /** Aborted first when the worker stops, so no lease is taken after that. */
   private readonly leasing = new AbortController()
   /** Parked calls whose result arrived, waiting for a slot, oldest first. */
   private readonly ready: { run: Active; callId: string }[] = []
+  /** Samples load once a second on its own timer; memory pressure gives memory back from parked runs. */
+  private readonly load = new LoadMonitor((sample) => { this.onLoad(sample) })
+  /** Load samples in a row over the cooling threshold, and when a parked run was last suspended for memory. */
+  private tight = 0
+  private cooledAt = 0
+  /** Why the worker stopped taking runs, while it does. */
+  private holding: 'lag' | 'memory' | undefined
 
   constructor(private readonly ctx: Context, private readonly client: WorkerClient,
     private readonly persistence: ServerPersistence, private readonly options: TonoWorkerOptions) {
@@ -495,13 +526,14 @@ export class TonoWorker {
   async close(): Promise<void> {
     this.closing = true
     this.leasing.abort()
-    this.wakeLease?.()
+    this.wake()
     const parked = [...this.active.values()].flatMap((run) => {
       const call = run.parked.keys().next().value
       return call === undefined ? [] : [this.goCold(run, call, 'the worker is stopping')]
     })
     await Promise.race([Promise.allSettled(parked), delay(3000)])
     this.stop.abort()
+    this.load.close()
     for (const run of this.active.values()) run.agent?.cancel({ kind: 'disposed' })
     await Promise.allSettled(this.loops)
     this.stopStream()
@@ -511,11 +543,14 @@ export class TonoWorker {
     const { signal } = this.stop
     const running = new Set<Promise<void>>()
     while (!signal.aborted && !this.closing) {
-      // Parked runs whose results arrived go on before new runs are taken.
-      const free = this.options.slots - this.busy() - this.ready.length
+      // Parked runs whose results arrived go on before new runs are taken; a loaded process takes none.
+      const sample = this.load.latest
+      const open = this.options.slots - this.busy() - this.ready.length
+      const free = admit(open, this.active.size === 0, sample, this.limits)
+      if (open > 0) this.noteHolding(free === 0 ? overloaded(sample, this.limits) : undefined, sample)
       if (free <= 0) {
-        // A run ending or parking frees a slot.
-        await Promise.race([...running, new Promise<void>((resolve) => { this.wakeLease = resolve })])
+        // A run ending or parking frees a slot; while load holds back, look again with the next sample.
+        await this.changed(open > 0 ? HEARTBEAT_MS : undefined)
         continue
       }
       let assignments: Assignment[] = []
@@ -538,6 +573,7 @@ export class TonoWorker {
             this.active.delete(assignment.run_id)
             running.delete(work)
             this.admitReady()
+            this.wake()
           })
         running.add(work)
       }
@@ -864,6 +900,77 @@ export class TonoWorker {
     })))
   }
 
+  private get limits(): { maxLagMs: number; maxMemory: number; coolMemory: number } {
+    const maxMemory = this.options.maxMemory ?? DEFAULT_MAX_MEMORY
+    return { maxLagMs: this.options.maxLagMs ?? DEFAULT_MAX_LAG_MS, maxMemory, coolMemory: Math.min(0.95, maxMemory + 0.05) }
+  }
+
+  /** Wake the lease loop: a run ended or parked, or the worker stops. */
+  private wake(): void {
+    const waiter = this.waiter
+    this.waiter = undefined
+    if (waiter === undefined) this.woken = true
+    else waiter()
+  }
+
+  /** Wait for a wake, or `ms` at most. A wake that came before the wait counts. */
+  private changed(ms?: number): Promise<void> {
+    if (this.woken) {
+      this.woken = false
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => {
+      const timer = ms === undefined ? undefined : setTimeout(() => {
+        this.waiter = undefined
+        resolve()
+      }, ms)
+      this.waiter = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+    })
+  }
+
+  /**
+   * A load sample: when memory stays over the cooling threshold, suspend the run parked longest, one at a time and
+   * at most every `COOL_EVERY_MS` (memory a suspended run gives back shows only after a while).
+   */
+  private onLoad(sample: LoadSample): void {
+    this.tight = shouldCool(sample, this.limits) ? this.tight + 1 : 0
+    if (this.closing || this.tight < COOL_AFTER_SAMPLES || Date.now() - this.cooledAt < COOL_EVERY_MS) return
+    if (this.coolOldest()) this.cooledAt = Date.now()
+  }
+
+  /** Log when the worker starts or stops holding back on load. */
+  private noteHolding(why: 'lag' | 'memory' | undefined, sample: LoadSample): void {
+    if (why === this.holding) return
+    const { lagMs, memory } = sample
+    const load = `event loop held up ${Math.round(lagMs)} ms, memory ${Math.round(memory * 100)}%`
+    if (why === undefined) this.ctx.logger.info(`TonoAgent worker takes runs again (${load}).`)
+    else this.ctx.logger.warn(`TonoAgent worker stops taking runs: ${why} (${load}).`)
+    this.holding = why
+  }
+
+  /**
+   * Give memory back: suspend the run parked longest on its call. Calls already going cold, whose cold path failed
+   * a moment ago, or whose run is gone are passed over. Returns whether one was picked.
+   */
+  private coolOldest(): boolean {
+    const now = Date.now()
+    let oldest: { run: Active; callId: string; since: number } | undefined
+    for (const run of this.active.values()) {
+      for (const [callId, waiter] of run.parked) {
+        const skip = waiter.result !== undefined || waiter.cooling !== undefined || waiter.gone === true
+          || (waiter.coldFailedAt !== undefined && now - waiter.coldFailedAt < COLD_RETRY_MS)
+        if (skip || (oldest !== undefined && oldest.since <= waiter.since)) continue
+        oldest = { run, callId, since: waiter.since }
+      }
+    }
+    if (oldest === undefined) return false
+    void this.goCold(oldest.run, oldest.callId, 'memory is short')
+    return true
+  }
+
   /** Runs that use a slot: active runs that are not parked. */
   private busy(): number {
     let busy = 0
@@ -890,9 +997,10 @@ export class TonoWorker {
         (this.options.parkSecs ?? DEFAULT_PARK_SECS) * 1000)
       const abort = () => {
         waiter.release()
-        reject(signal.reason ?? new Error('aborted'))
+        reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'))
       }
       const waiter: Parked = {
+        since: Date.now(),
         resolve,
         reject,
         release: () => {
@@ -901,12 +1009,15 @@ export class TonoWorker {
           run.parked.delete(callId)
         },
       }
-      if (signal.aborted) return abort()
+      if (signal.aborted) {
+        abort()
+        return
+      }
       signal.addEventListener('abort', abort, { once: true })
       run.parked.set(callId, waiter)
       // The run no longer uses its slot: a run whose result waits goes on, or a new one is taken.
       this.admitReady()
-      this.wakeLease?.()
+      this.wake()
     })
   }
 
@@ -946,8 +1057,10 @@ export class TonoWorker {
       // The run is gone (lease lost, cancelled): the heartbeat ends it. Anything else is retried, or the run
       // would stay parked with nothing left to wake it.
       const gone = error instanceof WorkerApiError && (error.status === 404 || error.status === 409)
+      if (gone) waiter.gone = true
+      else waiter.coldFailedAt = Date.now()
       if (!gone && !this.stop.signal.aborted && run.parked.get(callId) === waiter) {
-        setTimeout(() => { void this.goCold(run, callId, 'retrying') }, COLD_RETRY_MS).unref?.()
+        setTimeout(() => { void this.goCold(run, callId, 'retrying') }, COLD_RETRY_MS).unref()
       }
       return
     }
