@@ -13,8 +13,10 @@ import { SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, interruptedTurnClose
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
   WorkerApiError, type Assignment, type GatewayTool, type JsonSchemaNode, type JsonSchemaObject, type SeedRef, type TranscriptItem,
-  type WorkerClient,
+  type ToolCallResult, type ToolDraft, type WorkerClient,
+  type Snapshot,
 } from './client.ts'
+import { admit, LoadMonitor, overloaded, shouldCool, type LoadSample } from './load.ts'
 import type { ServerPersistence } from './persistence.ts'
 
 /** The content of one user message the worker sends. */
@@ -31,6 +33,40 @@ export interface TonoWorkerOptions {
   readonly provider: string
   readonly model: string
   readonly reasoningEffort?: ReasoningEffortId | undefined
+  /**
+   * Parking: a remote MCP call still running after this long answers `pending`, and the run waits in memory
+   * without using a slot. 0 turns parking off (the server then suspends the run after its own window).
+   */
+  readonly parkAfterMs?: number | undefined
+  /** Longest a run stays parked before it is suspended on the call (the cold path). */
+  readonly parkSecs?: number | undefined
+  /** Most runs parked at once; past that a run is suspended at once instead. */
+  readonly maxParked?: number | undefined
+  /** No new runs while the event loop was held up longer than this in the last second (ms); 0 turns it off. */
+  readonly maxLagMs?: number | undefined
+  /**
+   * No new runs while the process uses more than this share of its memory limit; 0.05 above it, parked runs are
+   * suspended to give memory back.
+   */
+  readonly maxMemory?: number | undefined
+}
+
+/** A call a parked run waits on. */
+interface Parked {
+  /** When asking for its cold path last failed (it is not asked again for a while to give memory back). */
+  coldFailedAt?: number | undefined
+  /** The run is gone (its cold path was refused): the heartbeat ends it. */
+  gone?: boolean | undefined
+  /** When the run parked on it. */
+  readonly since: number
+  resolve(result: ToolCallResult): void
+  reject(error: unknown): void
+  /** Stop the waiter's timer and listener and forget it. */
+  release(): void
+  /** The call's result, held until a slot is free for the run to go on with it. */
+  result?: ToolCallResult
+  /** The cold path in progress for this call, so it is asked for once. */
+  cooling?: Promise<void> | undefined
 }
 
 interface Outcome {
@@ -64,6 +100,15 @@ interface Active {
   emits: Promise<void>
   /** Tool names by call id, for the matching results. */
   readonly calls: Map<string, string>
+  /** Gateway calls in flight. */
+  inflight: number
+  /** Remote MCP calls the run is parked on, by call id. */
+  readonly parked: Map<string, Parked>
+}
+
+/** A run whose every gateway call in flight is parked: it waits without using a slot. */
+function isParked(run: Active): boolean {
+  return run.parked.size > 0 && run.parked.size >= run.inflight
 }
 
 /** Longest text of one tool argument or result in progress events and transcripts. */
@@ -120,8 +165,30 @@ type ValueSpec = Record<string, unknown>
 type ParameterSpec = Record<string, ValueSpec>
 
 /** Convert one JSON Schema node into DSH's value spec, recursively (nested objects need explicit openness). */
+/** The bounds and default of a schema node, as words: DSH's parameter spec has no field for them, and a tool that
+ * refuses `limit: 50` against `maximum: 20` must still tell the model so before the call. */
+function constraints(schema: JsonSchemaNode): string | undefined {
+  const parts: string[] = []
+  const min = schema.minimum
+  const max = schema.maximum
+  if (min !== undefined && max !== undefined) parts.push(`${min} to ${max}`)
+  else if (min !== undefined) parts.push(`at least ${min}`)
+  else if (max !== undefined) parts.push(`at most ${max}`)
+  if (schema.minLength !== undefined && schema.maxLength !== undefined) {
+    parts.push(schema.minLength === schema.maxLength
+      ? `exactly ${schema.minLength} characters`
+      : `${schema.minLength} to ${schema.maxLength} characters`)
+  } else if (schema.minLength !== undefined) parts.push(`at least ${schema.minLength} characters`)
+  else if (schema.maxLength !== undefined) parts.push(`at most ${schema.maxLength} characters`)
+  if (schema.default !== undefined) parts.push(`default ${JSON.stringify(schema.default)}`)
+  return parts.length === 0 ? undefined : parts.join('; ')
+}
+
 function valueSpec(schema: JsonSchemaNode): ValueSpec {
-  const annotations = schema.description === undefined ? {} : { description: schema.description }
+  const bounds = constraints(schema)
+  const description = [schema.description, bounds === undefined ? undefined : `(${bounds})`]
+    .filter(part => part !== undefined && part !== '').join(' ')
+  const annotations = description === '' ? {} : { description }
   switch (schema.type) {
     case 'object':
       return { ...annotations, type: 'object', additionalProperties: schema.additionalProperties ?? true,
@@ -151,6 +218,16 @@ interface Start {
   readonly base?: SeedRef | undefined
   /** Set when resuming: the message that continues the interrupted turn instead of the run's input. */
   readonly continuation?: string | undefined
+}
+
+/** The pi-ai route (tests/tono-agent.overlay.yml) that reaches the server's model relay, and the one alias it serves.
+ * The route key is pi-ai's OpenRouter vendor only so that requests carry `x-session-id`; it points at the relay. */
+const RELAY_PROVIDER = 'openrouter'
+const RELAY_MODEL = 'tono-selected'
+
+/** Whether a run's model calls go through its agent's model proxy (the server's `model_route`). */
+function relayed(snapshot: Snapshot): boolean {
+  return snapshot.model_route === 'relay'
 }
 
 /** How the server starts a background task's receipt (a note, not something the user said). */
@@ -183,6 +260,22 @@ const LEDGER_OUTPUT_LIMIT = 4000
 /** Longest streaming draft sent to the server, in characters (the final result is not limited by this). */
 const DRAFT_LIMIT = 262_144
 /**
+ * Longest streaming tool arguments sent to the server, in characters, as the server keeps them: above a 256 KiB
+ * `stage_frame` payload, since the raw JSON text carries escapes (the call itself is not limited by this).
+ */
+const TOOL_DRAFT_LIMIT = 524_288
+/** Extra wait between draft publishes per KiB of streaming tool arguments, since each publish resends them whole. */
+const TOOL_DRAFT_MS_PER_KIB = 1
+/** Longest wait between two draft publishes. */
+const DRAFT_INTERVAL_MAX_MS = 1000
+
+/** `text` cut to `limit` UTF-16 units, never between the halves of a surrogate pair. */
+function cut(text: string, limit: number): string {
+  if (text.length <= limit) return text
+  const end = text.charCodeAt(limit - 1) >= 0xD800 && text.charCodeAt(limit - 1) <= 0xDBFF ? limit - 1 : limit
+  return text.slice(0, end)
+}
+/**
  * Shortest time between two draft publishes. The first text of a turn goes out at once (a voice product starts
  * speaking on it); later text is gathered for this long, since each publish rewrites the whole draft.
  */
@@ -192,6 +285,22 @@ const DRAFT_INTERVAL_MS = 100
  * an interrupted run may keep going.
  */
 const HEARTBEAT_MS = 1000
+/** How long a remote MCP call runs before the run parks on it, unless the worker is configured otherwise. */
+const DEFAULT_PARK_AFTER_MS = 2000
+/** How long a run stays parked before it is suspended on its call. */
+const DEFAULT_PARK_SECS = 120
+/** Parked runs allowed per slot. */
+const DEFAULT_PARKED_PER_SLOT = 4
+/** No new runs while the event loop was held up longer than this, by default. */
+const DEFAULT_MAX_LAG_MS = 250
+/** No new runs past this share of the memory limit, by default. */
+const DEFAULT_MAX_MEMORY = 0.8
+/** Load samples in a row over the cooling threshold before a parked run is suspended for memory. */
+const COOL_AFTER_SAMPLES = 3
+/** Least time between two parked runs suspended for memory. */
+const COOL_EVERY_MS = 10_000
+/** Wait before asking again for a cold path that failed. */
+const COLD_RETRY_MS = 5000
 
 /**
  * Keep the model's view of the conversation's images within `limit`, counting the `incoming` images of the turn about
@@ -239,6 +348,12 @@ function offloadBeyondWindow(session: Session, limit: number, incoming: number):
 interface Draft {
   text: string
   reasoning: string
+  /** The tools whose arguments stream (`stream_arguments`), by name. */
+  readonly streaming: ReadonlySet<string>
+  /** Calls to those tools being written, by stream block index (deltas of several blocks may interleave). */
+  readonly calls: Map<number, { call_id: string; name: string; arguments: string }>
+  /** The call whose arguments grew last: the one the draft shows. */
+  tool?: { call_id: string; name: string; arguments: string } | undefined
   changed?: (() => void) | undefined
 }
 
@@ -300,6 +415,23 @@ export class TonoWorker {
   private readonly drafts = new WeakMap<Agent, Draft>()
   private readonly stopStream: () => void
   private readonly loops: Promise<void>[]
+  /** Set while the worker stops: no more leasing. */
+  private closing = false
+  /** Wakes a lease loop that waits for a free slot (a run parked). */
+  private waiter?: (() => void) | undefined
+  /** A wake that came while the lease loop was not waiting. */
+  private woken = false
+  /** Aborted first when the worker stops, so no lease is taken after that. */
+  private readonly leasing = new AbortController()
+  /** Parked calls whose result arrived, waiting for a slot, oldest first. */
+  private readonly ready: { run: Active; callId: string }[] = []
+  /** Samples load once a second on its own timer; memory pressure gives memory back from parked runs. */
+  private readonly load = new LoadMonitor((sample) => { this.onLoad(sample) })
+  /** Load samples in a row over the cooling threshold, and when a parked run was last suspended for memory. */
+  private tight = 0
+  private cooledAt = 0
+  /** Why the worker stopped taking runs, while it does. */
+  private holding: 'lag' | 'memory' | undefined
 
   constructor(private readonly ctx: Context, private readonly client: WorkerClient,
     private readonly persistence: ServerPersistence, private readonly options: TonoWorkerOptions) {
@@ -307,10 +439,33 @@ export class TonoWorker {
     const stopDrafts = ctx.on('agent/assistant-stream', ({ agent, frame }) => {
       const draft = this.drafts.get(agent)
       if (draft === undefined) return
-      if (frame.type === 'start') {
-        draft.text = ''
-        draft.reasoning = ''
+      if (frame.type === 'start' || frame.type === 'end') {
+        // A new model attempt starts over; an ended one (finished or abandoned) writes no more arguments.
+        if (frame.type === 'start') {
+          draft.text = ''
+          draft.reasoning = ''
+        }
+        draft.calls.clear()
+        draft.tool = undefined
       }
+      if (frame.type === 'chunk' && frame.chunk.type === 'tool-call-delta') {
+        const { chunk } = frame
+        let call = draft.calls.get(chunk.index)
+        // The first delta of a call names its tool; a call to a tool that does not stream is never tracked, nor one
+        // whose id the server would refuse (a refused publish would hold back the text draft too).
+        if (call === undefined && chunk.name !== undefined && draft.streaming.has(chunk.name)
+          && chunk.id !== '' && Buffer.byteLength(chunk.id) <= 256 && Buffer.byteLength(chunk.name) <= 128) {
+          call = { call_id: chunk.id, name: chunk.name, arguments: '' }
+          draft.calls.set(chunk.index, call)
+        }
+        if (call !== undefined && call.arguments.length < TOOL_DRAFT_LIMIT) {
+          call.arguments = cut(call.arguments + chunk.argumentsDelta, TOOL_DRAFT_LIMIT)
+          draft.tool = call
+        }
+      }
+      // A complete call writes no more arguments. Its draft stays, so its last arguments are still published: the
+      // server drops it once the call is made, and the attempt's `end` clears it here.
+      if (frame.type === 'chunk' && frame.chunk.type === 'block-end') draft.calls.delete(frame.chunk.index)
       // Keep the beginning: clients render a streaming draft from its start (the server keeps the same prefix).
       if (frame.type === 'chunk' && frame.chunk.type === 'text-delta' && draft.text.length < DRAFT_LIMIT) {
         draft.text = (draft.text + frame.chunk.text).slice(0, DRAFT_LIMIT)
@@ -364,9 +519,21 @@ export class TonoWorker {
     return device === undefined || device === null ? { account } : { account, device }
   }
 
-  /** Stop leasing, interrupt active runs (their leases expire and another worker resumes them). */
+  /**
+   * Stop leasing, suspend parked runs on their calls (any worker continues them when the calls end), interrupt
+   * active runs (their leases expire and another worker resumes them).
+   */
   async close(): Promise<void> {
+    this.closing = true
+    this.leasing.abort()
+    this.wake()
+    const parked = [...this.active.values()].flatMap((run) => {
+      const call = run.parked.keys().next().value
+      return call === undefined ? [] : [this.goCold(run, call, 'the worker is stopping')]
+    })
+    await Promise.race([Promise.allSettled(parked), delay(3000)])
     this.stop.abort()
+    this.load.close()
     for (const run of this.active.values()) run.agent?.cancel({ kind: 'disposed' })
     await Promise.allSettled(this.loops)
     this.stopStream()
@@ -375,29 +542,38 @@ export class TonoWorker {
   private async leaseLoop(): Promise<void> {
     const { signal } = this.stop
     const running = new Set<Promise<void>>()
-    while (!signal.aborted) {
-      const free = this.options.slots - this.active.size
+    while (!signal.aborted && !this.closing) {
+      // Parked runs whose results arrived go on before new runs are taken; a loaded process takes none.
+      const sample = this.load.latest
+      const open = this.options.slots - this.busy() - this.ready.length
+      const free = admit(open, this.active.size === 0, sample, this.limits)
+      if (open > 0) this.noteHolding(free === 0 ? overloaded(sample, this.limits) : undefined, sample)
       if (free <= 0) {
-        await Promise.race(running)
+        // A run ending or parking frees a slot; while load holds back, look again with the next sample.
+        await this.changed(open > 0 ? HEARTBEAT_MS : undefined)
         continue
       }
       let assignments: Assignment[] = []
       try {
-        assignments = (await this.client.lease(this.workerId, this.options.runtime, free, 10_000, signal)).assignments
+        assignments = (await this.client.lease(this.workerId, this.options.runtime, free, 10_000,
+          AbortSignal.any([signal, this.leasing.signal]))).assignments
       } catch (error) {
-        if (signal.aborted) break
+        if (signal.aborted || this.closing) break
         this.ctx.logger.warn('TonoAgent lease failed.', error)
         await delay(1000, undefined, { signal }).catch(() => {})
         continue
       }
       for (const assignment of assignments) {
-        const state: Active = { assignment, lost: false, cancelled: false, emits: Promise.resolve(), calls: new Map() }
+        const state: Active = { assignment, lost: false, cancelled: false, emits: Promise.resolve(), calls: new Map(),
+          inflight: 0, parked: new Map() }
         this.active.set(assignment.run_id, state)
         const work = this.execute(state)
           .catch((error: unknown) => { this.ctx.logger.warn(`TonoAgent run ${assignment.run_id} failed in the worker.`, error) })
           .finally(() => {
             this.active.delete(assignment.run_id)
             running.delete(work)
+            this.admitReady()
+            this.wake()
           })
         running.add(work)
       }
@@ -410,9 +586,18 @@ export class TonoWorker {
     while (!signal.aborted) {
       await delay(HEARTBEAT_MS, undefined, { signal }).catch(() => {})
       if (signal.aborted || this.active.size === 0) continue
-      const runs = [...this.active.values()].map(run => ({ run_id: run.assignment.run_id, epoch: run.assignment.epoch }))
+      const runs = [...this.active.values()].map(run => ({ run_id: run.assignment.run_id, epoch: run.assignment.epoch,
+        ...(run.parked.size === 0 ? {} : { pending: [...run.parked].filter(([, w]) => w.result === undefined).map(([id]) => id) }) }))
       try {
-        const { lost, cancel, steering } = await this.client.heartbeat(this.workerId, runs)
+        const { lost, cancel, steering, settled } = await this.client.heartbeat(this.workerId, runs)
+        for (const call of settled ?? []) {
+          const run = this.active.get(call.run_id)
+          const waiter = run?.parked.get(call.call_id)
+          if (run === undefined || waiter === undefined || waiter.result !== undefined) continue
+          waiter.result = { ok: call.ok, output: call.output }
+          this.ready.push({ run, callId: call.call_id })
+        }
+        this.admitReady()
         for (const id of lost) {
           const run = this.active.get(id)
           if (run === undefined) continue
@@ -582,6 +767,12 @@ export class TonoWorker {
     const effort = assignment.snapshot.reasoning_effort === undefined
       ? this.options.reasoningEffort
       : ReasoningEffortId(assignment.snapshot.reasoning_effort)
+    // A run that asked for a model goes through the server's relay, which puts the run's model in the body and signs
+    // the call for this run; every other run uses the worker's own provider.
+    const relay = relayed(assignment.snapshot)
+    const route = relay
+      ? { provider: RELAY_PROVIDER, model: RELAY_MODEL }
+      : { provider: this.options.provider, model: assignment.snapshot.model ?? this.options.model }
     const unbind = this.persistence.bind(sessionId, { runId: assignment.run_id, epoch: assignment.epoch, seed: start.base })
     const runSignal = new AbortController()
     const signal = AbortSignal.any([this.stop.signal, runSignal.signal])
@@ -589,13 +780,22 @@ export class TonoWorker {
       const handle = await this.ctx.agents.create({
         sessionId,
         ...(start.events.length > 0 ? { seed: start.events } : {}),
-        agentOptions: {
-          provider: this.options.provider,
-          model: assignment.snapshot.model ?? this.options.model,
-          ...(effort === undefined ? {} : { reasoningEffort: effort }),
-        },
+        agentOptions: { ...route, ...(effort === undefined ? {} : { reasoningEffort: effort }) },
         signal,
-        setup: (agentCtx) => { this.compose(agentCtx, run) },
+        setup: (agentCtx, agent) => {
+          this.compose(agentCtx, run)
+          // agentOptions only stand in until the session records a selection, and the seed carries the previous
+          // run's: select this run's route explicitly (as the agent loop's configured start does), or a run after a
+          // relayed one would call the relay without a model and a run asking for a model would silently skip it.
+          // The relay's one alias stands for whatever model each run selected, so a previous relayed run's effort
+          // belongs to another selection: only a worker route keeps the effort its session last used.
+          const previous = agent.model.current()
+          const keep = effort === undefined && !relay
+            && previous?.provider === route.provider && previous.model === route.model
+            ? previous.reasoningEffort
+            : effort
+          agent.model.select({ ...route, ...(keep === undefined ? {} : { reasoningEffort: keep }) })
+        },
       })
       try {
         run.agent = handle.agent
@@ -677,7 +877,14 @@ export class TonoWorker {
         // Make the call itself durable before its effect: a resumed attempt then always sees every call the
         // ledger has, and can be told its real outcome.
         if (run.agent !== undefined) await this.ctx.sessions.flush(run.agent.session)
-        const result = await this.client.invokeTool(runId, epoch, exec.callId, tool.name, args, exec.signal)
+        run.inflight++
+        let result: ToolCallResult
+        try {
+          result = await this.client.invokeTool(runId, epoch, exec.callId, tool.name, args, exec.signal, this.parkAfterMs)
+          if (result.pending === true) result = await this.park(run, exec.callId, exec.signal)
+        } finally {
+          run.inflight--
+        }
         if (result.suspended === true) {
           // An external tool: the server suspended the run and released its lease. Stop this attempt without
           // settling; once the caller delivers the result, any worker continues the run from here.
@@ -691,6 +898,188 @@ export class TonoWorker {
         return text
       },
     })))
+  }
+
+  private get limits(): { maxLagMs: number; maxMemory: number; coolMemory: number } {
+    const maxMemory = this.options.maxMemory ?? DEFAULT_MAX_MEMORY
+    return { maxLagMs: this.options.maxLagMs ?? DEFAULT_MAX_LAG_MS, maxMemory, coolMemory: Math.min(0.95, maxMemory + 0.05) }
+  }
+
+  /** Wake the lease loop: a run ended or parked, or the worker stops. */
+  private wake(): void {
+    const waiter = this.waiter
+    this.waiter = undefined
+    if (waiter === undefined) this.woken = true
+    else waiter()
+  }
+
+  /** Wait for a wake, or `ms` at most. A wake that came before the wait counts. */
+  private changed(ms?: number): Promise<void> {
+    if (this.woken) {
+      this.woken = false
+      return Promise.resolve()
+    }
+    return new Promise<void>((resolve) => {
+      const timer = ms === undefined ? undefined : setTimeout(() => {
+        this.waiter = undefined
+        resolve()
+      }, ms)
+      this.waiter = () => {
+        clearTimeout(timer)
+        resolve()
+      }
+    })
+  }
+
+  /**
+   * A load sample: when memory stays over the cooling threshold, suspend the run parked longest, one at a time and
+   * at most every `COOL_EVERY_MS` (memory a suspended run gives back shows only after a while).
+   */
+  private onLoad(sample: LoadSample): void {
+    this.tight = shouldCool(sample, this.limits) ? this.tight + 1 : 0
+    if (this.closing || this.tight < COOL_AFTER_SAMPLES || Date.now() - this.cooledAt < COOL_EVERY_MS) return
+    if (this.coolOldest()) this.cooledAt = Date.now()
+  }
+
+  /** Log when the worker starts or stops holding back on load. */
+  private noteHolding(why: 'lag' | 'memory' | undefined, sample: LoadSample): void {
+    if (why === this.holding) return
+    const { lagMs, memory } = sample
+    const load = `event loop held up ${Math.round(lagMs)} ms, memory ${Math.round(memory * 100)}%`
+    if (why === undefined) this.ctx.logger.info(`TonoAgent worker takes runs again (${load}).`)
+    else this.ctx.logger.warn(`TonoAgent worker stops taking runs: ${why} (${load}).`)
+    this.holding = why
+  }
+
+  /**
+   * Give memory back: suspend the run parked longest on its call. Calls already going cold, whose cold path failed
+   * a moment ago, or whose run is gone are passed over. Returns whether one was picked.
+   */
+  private coolOldest(): boolean {
+    const now = Date.now()
+    let oldest: { run: Active; callId: string; since: number } | undefined
+    for (const run of this.active.values()) {
+      for (const [callId, waiter] of run.parked) {
+        const skip = waiter.result !== undefined || waiter.cooling !== undefined || waiter.gone === true
+          || (waiter.coldFailedAt !== undefined && now - waiter.coldFailedAt < COLD_RETRY_MS)
+        if (skip || (oldest !== undefined && oldest.since <= waiter.since)) continue
+        oldest = { run, callId, since: waiter.since }
+      }
+    }
+    if (oldest === undefined) return false
+    void this.goCold(oldest.run, oldest.callId, 'memory is short')
+    return true
+  }
+
+  /** Runs that use a slot: active runs that are not parked. */
+  private busy(): number {
+    let busy = 0
+    for (const run of this.active.values()) if (!isParked(run)) busy++
+    return busy
+  }
+
+  /** What `park_after_ms` to send: undefined when parking is off. */
+  private get parkAfterMs(): number | undefined {
+    const after = this.options.parkAfterMs ?? DEFAULT_PARK_AFTER_MS
+    return after > 0 ? after : undefined
+  }
+
+  /**
+   * Park the run on a call the server answered `pending`: wait in memory, without a slot, for the result a
+   * heartbeat brings. Too many parked runs, or too long a wait, takes the cold path instead.
+   */
+  private park(run: Active, callId: string, signal: AbortSignal): Promise<ToolCallResult> {
+    const parked = [...this.active.values()].filter(isParked).length
+    const max = this.options.maxParked ?? this.options.slots * DEFAULT_PARKED_PER_SLOT
+    if (this.closing || (!isParked(run) && parked >= max)) return this.suspendOn(run, callId)
+    return new Promise<ToolCallResult>((resolve, reject) => {
+      const timer = setTimeout(() => { void this.goCold(run, callId, 'it waited too long') },
+        (this.options.parkSecs ?? DEFAULT_PARK_SECS) * 1000)
+      const abort = () => {
+        waiter.release()
+        reject(signal.reason instanceof Error ? signal.reason : new Error('aborted'))
+      }
+      const waiter: Parked = {
+        since: Date.now(),
+        resolve,
+        reject,
+        release: () => {
+          clearTimeout(timer)
+          signal.removeEventListener('abort', abort)
+          run.parked.delete(callId)
+        },
+      }
+      if (signal.aborted) {
+        abort()
+        return
+      }
+      signal.addEventListener('abort', abort, { once: true })
+      run.parked.set(callId, waiter)
+      // The run no longer uses its slot: a run whose result waits goes on, or a new one is taken.
+      this.admitReady()
+      this.wake()
+    })
+  }
+
+  /**
+   * Hand held results to their runs while slots are free. A run that is not parked (it has other work in flight)
+   * already holds its slot, so its result goes through at once.
+   */
+  private admitReady(): void {
+    for (let head = this.ready[0]; head !== undefined; head = this.ready[0]) {
+      const { run, callId } = head
+      const waiter = run.parked.get(callId)
+      if (waiter?.result !== undefined && isParked(run) && this.busy() >= this.options.slots) return
+      this.ready.shift()
+      if (waiter?.result === undefined) continue
+      const { result } = waiter
+      waiter.release()
+      waiter.resolve(result)
+    }
+  }
+
+  /** Suspend the run on a call it is parked on, handing the outcome to the call's waiter. Asked once per call. */
+  private goCold(run: Active, callId: string, why: string): Promise<void> {
+    const waiter = run.parked.get(callId)
+    // A call whose result already arrived only waits for a slot.
+    if (waiter === undefined || waiter.result !== undefined) return Promise.resolve()
+    waiter.cooling ??= this.cool(run, callId, waiter, why).finally(() => { waiter.cooling = undefined })
+    return waiter.cooling
+  }
+
+  private async cool(run: Active, callId: string, waiter: Parked, why: string): Promise<void> {
+    this.ctx.logger.info(`TonoAgent run ${run.assignment.run_id} suspends on ${callId}: ${why}.`)
+    let result: ToolCallResult
+    try {
+      result = await this.suspendOn(run, callId)
+    } catch (error) {
+      this.ctx.logger.warn(`TonoAgent run ${run.assignment.run_id} could not suspend on ${callId}.`, error)
+      // The run is gone (lease lost, cancelled): the heartbeat ends it. Anything else is retried, or the run
+      // would stay parked with nothing left to wake it.
+      const gone = error instanceof WorkerApiError && (error.status === 404 || error.status === 409)
+      if (gone) waiter.gone = true
+      else waiter.coldFailedAt = Date.now()
+      if (!gone && !this.stop.signal.aborted && run.parked.get(callId) === waiter) {
+        setTimeout(() => { void this.goCold(run, callId, 'retrying') }, COLD_RETRY_MS).unref()
+      }
+      return
+    }
+    if (result.suspended === true) {
+      // The attempt ends: every call the run waits on hears so.
+      for (const other of [...run.parked.values()]) {
+        other.release()
+        other.resolve(result)
+      }
+      return
+    }
+    if (run.parked.get(callId) === waiter) {
+      waiter.release()
+      waiter.resolve(result)
+    }
+  }
+
+  private suspendOn(run: Active, callId: string): Promise<ToolCallResult> {
+    return this.client.suspendTool(run.assignment.run_id, run.assignment.epoch, callId)
   }
 
   /** The runtime's attachment store (`dsh-attachment-local` in the worker profile; the plugin injects it). */
@@ -744,8 +1133,11 @@ export class TonoWorker {
 
   private async turn(run: Active, agent: Agent, texts: readonly UserContent[]): Promise<void> {
     const { assignment } = run
-    const draft: Draft = { text: '', reasoning: '' }
-    let published = { text: '', reasoning: '' }
+    const streaming = new Set(assignment.snapshot.gateway_tools.flatMap(tool => tool.stream_arguments === true ? [tool.name] : []))
+    const draft: Draft = { text: '', reasoning: '', streaming, calls: new Map() }
+    let published: { text: string; reasoning: string; tool: ToolDraft | undefined } = { text: '', reasoning: '', tool: undefined }
+    const sameTool = (a: ToolDraft | undefined, b: ToolDraft | undefined): boolean =>
+      a === b || (a !== undefined && b !== undefined && a.call_id === b.call_id && a.arguments === b.arguments)
     this.drafts.set(agent, draft)
     const watching = new AbortController()
     const stopped = new Promise<void>((resolve) => {
@@ -753,20 +1145,24 @@ export class TonoWorker {
     })
     const publishing = (async () => {
       while (!watching.signal.aborted) {
-        if (draft.text === published.text && draft.reasoning === published.reasoning) {
+        if (draft.text === published.text && draft.reasoning === published.reasoning && sameTool(draft.tool, published.tool)) {
           // Nothing new: wait for the next text, and publish it as soon as it comes.
           await Promise.race([new Promise<void>((resolve) => { draft.changed = resolve }), stopped])
           draft.changed = undefined
           continue
         }
-        const current = { text: draft.text, reasoning: draft.reasoning }
+        // A copy: the call keeps growing while this publish is under way.
+        const tool = draft.tool === undefined ? undefined : { ...draft.tool }
+        const current = { text: draft.text, reasoning: draft.reasoning, tool }
         try {
-          await this.client.draft(assignment.run_id, assignment.epoch, assignment.attempt, current.text, current.reasoning)
+          await this.client.draft(assignment.run_id, assignment.epoch, assignment.attempt, current.text, current.reasoning, tool)
           published = current
         } catch (error) {
           this.ctx.logger.debug('TonoAgent draft publish failed.', error)
         }
-        await delay(DRAFT_INTERVAL_MS, undefined, { signal: watching.signal }).catch(() => {})
+        const interval = Math.min(DRAFT_INTERVAL_MAX_MS,
+          DRAFT_INTERVAL_MS + Math.floor((tool?.arguments.length ?? 0) / 1024) * TOOL_DRAFT_MS_PER_KIB)
+        await delay(interval, undefined, { signal: watching.signal }).catch(() => {})
       }
     })()
     try {

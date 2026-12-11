@@ -50,5 +50,46 @@
       config:
         fetch: true
         searchTimeoutMs: 60000
+    # todo_write: offered only to presets that list it in runtime_tools (the worker restricts per run). The list
+    # lives in the run's session and starts empty each turn, as in DSH itself.
+    - id: tool-todo
+      name: '@deepseek-ai/dsh-tool-todo'
+      config:
+        allowParallelInProgress: false
+    # Runs that asked for a model (an agent with a model proxy) call it through the TonoAgent server's relay,
+    # which signs each call for the run and puts the run's model in the body: the route serves one alias, and the
+    # session id (tono-<run>-<attempt>) names the run. The route key is `openrouter` because only pi-ai's installed
+    # vendors send a session header (x-session-id); its endpoint, protocol and models are all overridden here.
+    # Deployments point baseURL at their server with a patch.
+    - id: llm-pi-ai
+      name: '@deepseek-ai/dsh-llm-pi-ai'
+      config:
+        providers:
+          openrouter:
+            displayName: TonoAgent model relay
+            apiKeyEnv: TONO_AGENT_WORKER_TOKEN
+            api: openai-completions
+            baseURL: http://127.0.0.1:8790/internal/worker/v1/model
+            retryPolicy:
+              mode: normal
+              maxRetries: 2
+            compat:
+              maxTokensField: max_tokens
+              supportsStore: false
+              supportsDeveloperRole: false
+              supportsUsageInStreaming: true
+              # The reasoning wire format the model gateway reads; the gateway applies the run's frozen effort anyway.
+              thinkingFormat: deepseek
+            models:
+              - id: tono-selected
+                name: Run-selected model
+                contextWindow: 131072
+                maxTokens: 32768
+                # The efforts dsh-api lets an account select (resident_model EFFORTS); the run asks for one of them.
+                reasoningEfforts:
+                  off: null
+                  low: low
+                  high: high
+                  max: max
     - id: tono-agent-worker
       name: '../src/tono-agent/index.ts'

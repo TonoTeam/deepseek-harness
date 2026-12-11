@@ -41,6 +41,8 @@ export interface Snapshot {
   readonly reasoning_effort?: string
   /** Most images the model sees in the conversation, the latest ones; absent means all of them. */
   readonly image_history?: number
+  /** `relay`: the run asked for a model, and its model calls go through the server's relay to its model proxy. */
+  readonly model_route?: string
 }
 
 /** A tool executed by the server on the worker's behalf. */
@@ -49,6 +51,16 @@ export interface GatewayTool {
   readonly description: string
   readonly parameters: JsonSchemaObject
   readonly replay: 'safe' | 'idempotent' | 'never'
+  /** The server shows this tool's arguments to its subscribers while the model writes them (`tool.draft`). */
+  readonly stream_arguments?: boolean
+}
+
+/** The tool call the model is writing now, as a streaming draft sends it. */
+export interface ToolDraft {
+  readonly call_id: string
+  readonly name: string
+  /** The arguments' raw JSON text so far. */
+  readonly arguments: string
 }
 
 /** One JSON Schema node of a gateway tool's parameters (the subset DSH accepts). */
@@ -60,6 +72,12 @@ export interface JsonSchemaNode {
   readonly additionalProperties?: boolean
   readonly items?: JsonSchemaNode
   readonly enum?: readonly (string | number | boolean | null)[]
+  /** Bounds and default: DSH's parameter spec cannot carry them, so the worker states them in the description. */
+  readonly minimum?: number
+  readonly maximum?: number
+  readonly minLength?: number
+  readonly maxLength?: number
+  readonly default?: unknown
 }
 
 /** The parameters object of a gateway tool. */
@@ -94,6 +112,25 @@ export class WorkerApiError extends Error {
 export interface SeedRef {
   readonly session: string
   readonly count: number
+}
+
+/**
+ * What a gateway call came to: its result; `suspended` (the run was suspended on it and this attempt ends); or
+ * `pending` (a remote MCP call still running: the worker parks the run and hears the result with a heartbeat).
+ */
+export interface ToolCallResult {
+  readonly ok: boolean
+  readonly output: unknown
+  readonly suspended?: boolean
+  readonly pending?: boolean
+}
+
+/** The result of a call a parked run waits on, from a heartbeat. */
+export interface SettledCall {
+  readonly run_id: string
+  readonly call_id: string
+  readonly ok: boolean
+  readonly output: unknown
 }
 
 /** A gateway tool call as recorded in the run's ledger. */
@@ -220,11 +257,14 @@ export class WorkerClient {
       { retry: true, timeoutMs: waitMs + 30_000, signal })
   }
 
-  /** `steering`: held runs with steering input waiting (older servers omit it). */
+  /**
+   * `steering`: held runs with steering input waiting (older servers omit it). `pending` lists the calls a parked
+   * run waits on; `settled` carries the results of those that ended.
+   */
   heartbeat(
     workerId: string,
-    runs: { run_id: string; epoch: number }[],
-  ): Promise<{ lost: string[]; cancel: string[]; steering?: string[] }> {
+    runs: { run_id: string; epoch: number; pending?: string[] }[],
+  ): Promise<{ lost: string[]; cancel: string[]; steering?: string[]; settled?: SettledCall[] }> {
     return this.request('POST', '/internal/worker/v1/heartbeat', { worker_id: workerId, runs }, { retry: true })
   }
 
@@ -262,9 +302,13 @@ export class WorkerClient {
       { epoch, first_seq: firstSeq, events })
   }
 
-  draft(runId: string, epoch: number, attempt: number, text: string, reasoning?: string): Promise<void> {
-    return this.request('POST', `/internal/worker/v1/runs/${runId}/draft`,
-      { epoch, attempt, text, ...(reasoning === undefined || reasoning === '' ? {} : { reasoning }) })
+  /** Publish the attempt's streaming draft; `tool` absent clears the server's tool draft. */
+  draft(runId: string, epoch: number, attempt: number, text: string, reasoning?: string, tool?: ToolDraft): Promise<void> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/draft`, {
+      epoch, attempt, text,
+      ...(reasoning === undefined || reasoning === '' ? {} : { reasoning }),
+      ...(tool === undefined ? {} : { tool }),
+    })
   }
 
   emit(runId: string, epoch: number, type: string, data: unknown): Promise<unknown> {
@@ -278,9 +322,19 @@ export class WorkerClient {
     tool: string,
     args: unknown,
     signal: AbortSignal,
-  ): Promise<{ ok: boolean; output: unknown; suspended?: boolean }> {
+    parkAfterMs?: number,
+  ): Promise<ToolCallResult> {
     return this.request('POST', `/internal/worker/v1/runs/${runId}/tools/${encodeURIComponent(callId)}`,
-      { epoch, tool, args }, { timeoutMs: 15 * 60_000, signal })
+      { epoch, tool, args, ...(parkAfterMs === undefined ? {} : { park_after_ms: parkAfterMs }) },
+      { timeoutMs: 15 * 60_000, signal })
+  }
+
+  /**
+   * Give up a run parked on a remote MCP call: the server suspends the run on it (`suspended`), or hands back the
+   * call's result if it already ended. Not retried: a repeat after the run suspended is refused.
+   */
+  suspendTool(runId: string, epoch: number, callId: string): Promise<ToolCallResult> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/tools/${encodeURIComponent(callId)}/suspend`, { epoch })
   }
 
   /**
