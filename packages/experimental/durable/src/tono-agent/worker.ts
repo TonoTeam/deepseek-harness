@@ -394,10 +394,13 @@ function sniffImage(data: Uint8Array, declared: string): ImageMediaType {
   return (declared.split(';')[0] ?? '').trim().toLowerCase() as ImageMediaType
 }
 
-function prompt(assignment: Assignment): string {
+export function prompt(assignment: Assignment): string {
   const files = assignment.input.files ?? []
   if (files.length === 0) return assignment.input.text
-  return `${assignment.input.text}\n\nAttached uploads (copy into the sandbox with load_file before reading): ${files.join(', ')}`
+  if ((assignment.snapshot.gateway_tools ?? []).some(tool => tool.name === 'load_file')) {
+    return `${assignment.input.text}\n\nAttached uploads (copy into the sandbox with load_file before reading): ${files.join(', ')}`
+  }
+  return `${assignment.input.text}\n\nAttached uploads (no sandbox load_file in this session; read via your mounted artifact/file tools or delegate to a background task): ${files.join(', ')}`
 }
 
 /** The sha256 hex of a normalized image (its attachment id is `sha256:<hex>`). */
