@@ -83,7 +83,9 @@
             models:
               - id: tono-selected
                 name: Run-selected model
-                contextWindow: 131072
+                # The largest window behind the alias, so that no answer within a model's window is taken for an
+                # overflow. When a conversation is compacted comes from the run's own model (src/tono-agent/limits.ts).
+                contextWindow: 1048576
                 maxTokens: 32768
                 # The efforts dsh-api lets an account select (resident_model EFFORTS); the run asks for one of them.
                 reasoningEfforts:

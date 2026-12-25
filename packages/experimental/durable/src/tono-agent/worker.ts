@@ -16,6 +16,7 @@ import {
   type ToolCallResult, type ToolDraft, type WorkerClient,
   type Snapshot,
 } from './client.ts'
+import { limitsSessions, sessionLimits } from './limits.ts'
 import { admit, LoadMonitor, overloaded, shouldCool, type LoadSample } from './load.ts'
 import type { ServerPersistence } from './persistence.ts'
 
@@ -784,6 +785,8 @@ export class TonoWorker {
         signal,
         setup: (agentCtx, agent) => {
           this.compose(agentCtx, run)
+          const compaction: unknown = this.ctx.get('compaction')
+          if (limitsSessions(compaction)) compaction.limitSession(agent.session, sessionLimits(assignment.snapshot, relay))
           // agentOptions only stand in until the session records a selection, and the seed carries the previous
           // run's: select this run's route explicitly (as the agent loop's configured start does), or a run after a
           // relayed one would call the relay without a model and a run asking for a model would silently skip it.
