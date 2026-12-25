@@ -79,6 +79,10 @@ All settings are optional. With context window `W`, effective request output cap
 
 Misconfiguration fails fast: unknown settings, duplicate per-model overrides, invalid token counts, both retention forms together, or a retention ratio at least as large as the threshold ratio reject the plugin at load. When the model is first used, `W − O − B` must be positive and the resolved retained budget must be below the trigger. Zero headroom requires an explicit positive `maxTokens`, globally or in that model policy. Small-window deployments must configure headroom that fits their capacity; lower `thresholdRatio` to compact earlier.
 
+### Limits for one session
+
+A host whose route stands for several models, or whose sessions belong to products with different budgets, can call `ctx.compaction.limitSession(session, limits)` on this backend. `contextWindow` and `outputTokens` replace the capacity and output reservation the route declares, `windowCap` limits how much of the window the session may fill, and `thresholdRatio` replaces the policy's ratio. The trigger becomes `floor(min(min(W, windowCap) × thresholdRatio, W − O − B))`, where `B` takes at most a quarter of `W − O`, so a small window needs no headroom setting. The retained tail shrinks with the cap and with a lowered ratio. Limits last as long as the live session object and are not logged; set them again after resuming.
+
 ### What happens when condensation runs
 
 The oldest balanced span is replaced by one summary message and the recent tail stays verbatim; the conversation continues from the summary. The operation reports how many history items were condensed and the estimated tokens freed. If nothing can be condensed safely — for example the whole conversation is one indivisible unit — nothing changes and nothing is written to the session log. If no model is available to write the summary (no configured target and no routed request yet), condensation fails with a clear error telling you to configure the summarization provider and model or route one request.
