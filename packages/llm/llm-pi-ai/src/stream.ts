@@ -75,6 +75,16 @@ function classifyPiAiError(message: string): BuiltinLlmFailureCode {
   return 'PI_AI_ERROR'
 }
 
+// Gemini's OpenAI-compatible API ends a response this way after dropping a function call it could not form. The
+// call never arrives, but the text sent before it is complete.
+const MALFORMED_CALL = /^Provider finish_reason: malformed_function_call$/i
+
+/** Whether a response carries text and no tool call, so that its text can stand as the answer. */
+function isTextAnswer(message: AssistantMessage): boolean {
+  return message.content.some(block => block.type === 'text' && block.text.trim() !== '')
+    && !message.content.some(block => block.type === 'toolCall')
+}
+
 /**
  * Map a terminal pi-ai event to the harness finish reason.
  * @param message - the assistant message carried by the `done` or `error` event.
@@ -82,7 +92,8 @@ function classifyPiAiError(message: string): BuiltinLlmFailureCode {
  * @returns the mapped harness reason. Recognized error text, `stop` usage above
  *   `contextWindow`, and zero-output `length` usage that fills the window map
  *   to `CONTEXT_WINDOW_EXCEEDED`; a `stop` with no content blocks maps to an
- *   `EMPTY_RESPONSE` error, while terminal `pending` and `deferred` states map
+ *   `EMPTY_RESPONSE` error; a text answer whose function call Gemini dropped
+ *   as malformed is a `stop`, while terminal `pending` and `deferred` states map
  *   to non-retryable `PI_AI_ERROR` failures.
  */
 export function mapStopReason(message: AssistantMessage, contextWindow?: number): FinishReason {
@@ -130,6 +141,7 @@ export function mapStopReason(message: AssistantMessage, contextWindow?: number)
     }
     case 'error': {
       const text = message.errorMessage ?? 'pi-ai stream error'
+      if (MALFORMED_CALL.test(text) && isTextAnswer(message)) return { kind: 'stop' }
       return { kind: 'error', failure: { message: text, code: classifyPiAiError(text) } }
     }
   }
