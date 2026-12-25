@@ -13,6 +13,8 @@ import { toolPairingBalancedAfter, toolPairingBalancedBefore } from '@deepseek-a
 import {
   resolveCompactSpec,
   resolveConfig,
+  resolveLimitedCompactSpec,
+  resolveSessionLimits,
   resolveTargetPolicy,
 } from '@deepseek-ai/dsh-compaction-basic/src/config.ts'
 import type { CompactionResult } from '@deepseek-ai/dsh-compaction'
@@ -448,6 +450,30 @@ describe('compact configuration and defaults', () => {
     })
   })
 
+  it.each([
+    ['a large model', { contextWindow: 1_000_000, outputTokens: 393_216 }, 541_248, 97_085],
+    ['a model whose output leaves the ratio in charge', { contextWindow: 1_048_576, outputTokens: 131_072 }, 838_860, 146_800],
+    ['a window smaller than the default headroom', { contextWindow: 32_768, outputTokens: 4_096 }, 21_504, 4_587],
+    ['a cap on a large model', { contextWindow: 1_000_000, outputTokens: 393_216, windowCap: 200_000 }, 160_000, 32_000],
+    ['a cap above the window', { contextWindow: 32_768, outputTokens: 4_096, windowCap: 200_000 }, 21_504, 4_587],
+    ['a lower ratio', { contextWindow: 1_000_000, outputTokens: 393_216, thresholdRatio: 0.2 }, 200_000, 24_271],
+    ['no limit at all', {}, 727_040, 126_812],
+  ])('scales a session to %s', (_name, limits, threshold, retained) => {
+    const policy = resolveTargetPolicy(resolveConfig({}), { provider: MODEL, model: MODEL })
+
+    expect(resolveLimitedCompactSpec(policy, 1_048_576, 256_000, resolveSessionLimits(limits))).toMatchObject({
+      thresholdTokens: threshold,
+      retainTokens: retained,
+    })
+  })
+
+  it('rejects session limits that cannot describe a model', () => {
+    for (const limits of [
+      { contextWindow: 0 }, { outputTokens: 1.5 }, { windowCap: -1 }, { thresholdRatio: 0 }, { thresholdRatio: 1.1 },
+      { contextWindow: 4_096, outputTokens: 4_096 },
+    ]) expect(() => resolveSessionLimits(limits)).toThrow(/SessionCompactionLimits/)
+  })
+
   it.each([500, 501])('rejects headroom %i that exhausts the remaining capacity', (headroomTokens) => {
     const policy = resolveTargetPolicy(resolveConfig({ headroomTokens }), { provider: MODEL, model: MODEL })
     expect(() => resolveCompactSpec(policy, 1_000, 500))
@@ -645,6 +671,15 @@ describe('pressure measurement and retention', () => {
       reason: 'change',
     })
     await expect(compactIfNeeded(compact, session)).resolves.not.toBeNull()
+  })
+
+  it('compacts a session by its own limits and leaves others to the route', async () => {
+    const compact = service({ auto: false, headroomTokens: 0, maxTokens: 512 }, createContext(10_000))
+    const [limited, other] = [conversation(4), conversation(4)]
+    compact.limitSession(limited, { windowCap: 500 })
+
+    await expect(compactIfNeeded(compact, other)).resolves.toBeNull()
+    await expect(compactIfNeeded(compact, limited)).resolves.not.toBeNull()
   })
 
   it('gates pressure on the reserve the routed envelope records', async () => {

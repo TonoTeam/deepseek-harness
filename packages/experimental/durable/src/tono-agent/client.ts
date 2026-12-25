@@ -43,6 +43,10 @@ export interface Snapshot {
   readonly image_history?: number
   /** `relay`: the run asked for a model, and its model calls go through the server's relay to its model proxy. */
   readonly model_route?: string
+  /** What the run's own model takes, as its caller said; only for a relayed run. */
+  readonly model_limits?: { readonly context_window_tokens: number; readonly max_output_tokens: number }
+  /** When the conversation is compacted, as the agent or the run chose; absent fields follow the model. */
+  readonly compaction?: { readonly window_tokens?: number; readonly ratio?: number }
 }
 
 /** A tool executed by the server on the worker's behalf. */

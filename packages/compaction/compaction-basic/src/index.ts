@@ -22,6 +22,8 @@ import type { AnsweredRoute } from './answered-route.ts'
 import {
   resolveCompactSpec,
   resolveConfig,
+  resolveLimitedCompactSpec,
+  resolveSessionLimits,
   resolveTargetPolicy,
   TargetPressureConfigError,
 } from './config.ts'
@@ -36,6 +38,7 @@ import type {
   BasicCompactionConfig,
   ModelCompactPolicyConfig,
   ResolvedConfig,
+  SessionCompactionLimits,
 } from './types.ts'
 
 export type {
@@ -46,6 +49,7 @@ export type {
   ResolvedConfig,
   ResolvedRetention,
   ResolvedTargetPolicy,
+  SessionCompactionLimits,
 } from './types.ts'
 
 /** Detach a route that names both provider and model; any other value is no route. */
@@ -157,6 +161,7 @@ export class BasicCompactionEngine extends CompactionEngine {
   private readonly warnedPressureConfigTargets = new Set<string>()
   private readonly overflowRetries = new WeakMap<Agent, number>()
   private readonly overflowAgents = new WeakMap<Session, Agent>()
+  private readonly sessionLimits = new WeakMap<Session, SessionCompactionLimits>()
   /** Registered at construction; `summarize()` awaits it, so no read precedes readiness. */
   private readonly answeredRoute: Promise<ProjectionHandle<AnsweredRoute>>
 
@@ -165,6 +170,17 @@ export class BasicCompactionEngine extends CompactionEngine {
     this.config = resolveConfig(config)
     this.answeredRoute = this.ctx.sessionProjections.register(answeredRouteProjectionDefinition)
     if (this.config.auto) this._registerAutomaticCompaction()
+  }
+
+  /**
+   * Give one live session its own limits for automatic pressure compaction, replacing any it had. They last as long as
+   * the session object and are not logged: a host that resumes the session sets them again.
+   * @param session - live session the limits apply to.
+   * @param limits - the model's real capacity and the session's own trigger; absent fields keep the route's.
+   * @throws Error when the limits are invalid.
+   */
+  limitSession(session: Session, limits: SessionCompactionLimits): void {
+    this.sessionLimits.set(session, resolveSessionLimits(limits))
   }
 
   /** Fail plugin activation when the answered-route projection cannot register. */
@@ -364,11 +380,11 @@ export class BasicCompactionEngine extends CompactionEngine {
         + 'configure contextWindow on that adapter model',
       )
     }
-    const spec = resolveCompactSpec(
-      policy,
-      info.context.contextWindow,
-      reservedCompletionTokens(header, info.defaultMaxTokens),
-    )
+    const reserved = reservedCompletionTokens(header, info.defaultMaxTokens)
+    const limits = this.sessionLimits.get(agent.session)
+    const spec = limits === undefined
+      ? resolveCompactSpec(policy, info.context.contextWindow, reserved)
+      : resolveLimitedCompactSpec(policy, info.context.contextWindow, reserved, limits)
     if (measurement.totalTokens < spec.thresholdTokens) return null
 
     // Once pressure qualifies, land the model-free pass before choosing a

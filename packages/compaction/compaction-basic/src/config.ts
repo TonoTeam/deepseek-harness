@@ -14,6 +14,7 @@ import type {
   ResolvedConfig,
   ResolvedRetention,
   ResolvedTargetPolicy,
+  SessionCompactionLimits,
 } from './types.ts'
 
 /** Default request-pressure fraction for every routed model. */
@@ -21,6 +22,9 @@ const DEFAULT_THRESHOLD_RATIO = 0.8
 
 /** Default verbatim-tail fraction for every routed model. */
 const DEFAULT_RETAIN_RATIO = 0.16
+
+/** Most of a limited session's message budget that headroom may take, so a small window keeps room to work in. */
+const LIMITED_HEADROOM_RATIO = 0.25
 
 /** Fields shared by top-level defaults and exact-target overrides. */
 const POLICY_CONFIG_KEYS = [
@@ -214,6 +218,68 @@ export function resolveCompactSpec(
     compactionRetries: policy.compactionRetries,
     maxOverflowRetries: policy.maxOverflowRetries,
   })
+}
+
+/**
+ * Validate and detach one session's limits.
+ * @param limits - limits supplied by the host.
+ * @returns immutable limits.
+ * @throws Error when a token count is not a positive integer, the output leaves no message budget, or the ratio is
+ *   outside `(0, 1]`.
+ */
+export function resolveSessionLimits(limits: SessionCompactionLimits): SessionCompactionLimits {
+  for (const field of ['contextWindow', 'outputTokens', 'windowCap'] as const) {
+    const value = limits[field]
+    if (value !== undefined) assertPositiveInteger(`SessionCompactionLimits.${field}`, value)
+  }
+  const { contextWindow, outputTokens, thresholdRatio } = limits
+  if (contextWindow !== undefined && outputTokens !== undefined && outputTokens >= contextWindow) {
+    throw new Error(
+      `SessionCompactionLimits: outputTokens (${outputTokens}) must be less than contextWindow (${contextWindow})`,
+    )
+  }
+  if (thresholdRatio !== undefined && !(thresholdRatio > 0 && thresholdRatio <= 1)) {
+    throw new Error(`SessionCompactionLimits: thresholdRatio (${thresholdRatio}) must be in (0, 1]`)
+  }
+  return deepFreeze({ ...limits })
+}
+
+/**
+ * Scale one routed policy for a session with its own limits.
+ *
+ * The threshold is `floor(min(cappedWindow * ratio, window - output - headroom))`. Headroom takes at most a quarter
+ * of the message budget, so a model with a small window still gets a usable threshold. The retained tail shrinks with
+ * the cap and with a lowered ratio, so a session that compacts early does not compact again right away.
+ *
+ * @param policy - merged policy for the exact routed target.
+ * @param contextWindow - adapter-owned capacity, used unless the limits name one.
+ * @param reservedCompletionTokens - output one routed request reserves, used unless the limits name one.
+ * @param limits - validated limits of the session.
+ * @returns detached immutable pressure and retention budgets.
+ */
+export function resolveLimitedCompactSpec(
+  policy: ResolvedTargetPolicy,
+  contextWindow: number,
+  reservedCompletionTokens: number,
+  limits: SessionCompactionLimits,
+): ResolvedCompactSpec {
+  const window = limits.contextWindow ?? contextWindow
+  const reserved = limits.outputTokens ?? reservedCompletionTokens
+  const thresholdRatio = limits.thresholdRatio ?? policy.thresholdRatio
+  const messageBudgetTokens = window - reserved
+  const { retainRatio, retainTokens, ...shared } = policy
+  const spec = resolveCompactSpec({
+    ...shared,
+    thresholdRatio,
+    headroomTokens: Math.min(policy.headroomTokens, Math.max(0, Math.floor(messageBudgetTokens * LIMITED_HEADROOM_RATIO))),
+    retainTokens: 0,
+  }, window, reserved)
+  const cap = Math.min(window, limits.windowCap ?? window)
+  const thresholdTokens = Math.min(spec.thresholdTokens, Math.floor(cap * thresholdRatio))
+  const retained = retainTokens ?? Math.floor(
+    Math.min(messageBudgetTokens, cap) * retainRatio * Math.min(1, thresholdRatio / policy.thresholdRatio),
+  )
+  return deepFreeze({ ...spec, thresholdTokens, retainTokens: Math.min(retained, Math.floor(thresholdTokens / 2)) })
 }
 
 /** Choose an explicit retention form or inherit the already-resolved fallback. */

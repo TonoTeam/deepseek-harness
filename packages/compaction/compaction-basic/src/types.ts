@@ -84,3 +84,18 @@ export type ResolvedCompactSpec = Omit<ResolvedTargetPolicy, 'retainRatio' | 're
   readonly thresholdTokens: number
   readonly retainTokens: number
 }
+
+/**
+ * What one session's automatic compaction goes by in place of its route's declaration and the configured trigger,
+ * for hosts whose route stands for different models or whose sessions belong to different products.
+ */
+export interface SessionCompactionLimits {
+  /** Full window of the model behind the session's route. Defaults to the adapter's declared capacity. */
+  readonly contextWindow?: number
+  /** Output tokens the model's endpoint reserves per request. Defaults to the routed request's own cap. */
+  readonly outputTokens?: number
+  /** Most of the window the session may fill before compaction; it only ever lowers the threshold. */
+  readonly windowCap?: number
+  /** Fraction of the (capped) window for pressure. Defaults to the policy's `thresholdRatio`. */
+  readonly thresholdRatio?: number
+}
