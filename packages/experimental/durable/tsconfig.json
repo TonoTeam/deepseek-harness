@@ -42,6 +42,9 @@
       "path": "../../llm/llm"
     },
     {
+      "path": "../../llm/llm-pi-ai"
+    },
+    {
       "path": "../../session/session-persistence"
     },
     {
