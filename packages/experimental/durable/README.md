@@ -45,6 +45,8 @@ The overlay reads `DSH_DURABLE_DATABASE_URL`, `DSH_DURABLE_PORT` and `DSH_DURABL
 
 Run the multi-process check against a disposable database with `DSH_DURABLE_TEST_DATABASE_URL=… node packages/experimental/durable/tests/acceptance.mjs`. It creates and removes its own schema and drives the DSH profile against a scripted model.
 
+The TonoAgent worker reads `/v1/models` when `TONO_AGENT_MODEL_GATEWAY_URL` is set. It uses the credential named by `TONO_AGENT_MODEL_GATEWAY_KEY_ENV` (default `DEEPSEEK_API_KEY`). It sends OpenAI-only models through pi-ai and keeps the worker provider for models that support Anthropic Messages. If the gateway lists `gemini-4-hydrogen` without a protocol, the worker uses Chat Completions with a 1,048,576-token context window, up to 65,536 output tokens and the `low`, `high` and `max` reasoning levels. Explicit protocols take precedence.
+
 ### Compare the file workload
 
 The [comparison driver](tests/benchmark/load.py) runs 10 or 100 synthetic reconciliation tasks through one pooled worker and one `sandbox-code` CubeSandbox per account. It uses the original Pi comparison seeds and verifies the JSON totals, CSV rows and account isolation. Run it on the benchmark host with the benchmark-only profile and an isolated PostgreSQL container. The file tools act only in the assigned guest. These tasks have one execution attempt because tool writes may already have occurred when an attempt is interrupted.

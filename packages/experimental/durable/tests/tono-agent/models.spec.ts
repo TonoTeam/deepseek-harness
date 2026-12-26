@@ -116,6 +116,21 @@ describe('gateway routes', () => {
     expect(gate.chats()).toHaveLength(1)
   })
 
+  it('routes a listed Hydrogen id until the gateway supplies its own protocol', async () => {
+    const list: { data: unknown[] } = { data: [{ id: GEMINI.id }, { id: FLASH.id }] }
+    const gate = await gateway(list)
+    const { ctx, models } = await mounted(gate.url)
+    expect(await models.route(FLASH.id)).toBeUndefined()
+    expect(await models.route(GEMINI.id)).toMatchObject({ contextWindow: 1048576, maxTokens: 65536 })
+    expect(await ask(ctx, GEMINI.id, 'high')).toBe('minutes')
+    expect(gate.chats()[0]?.body).toMatchObject({ model: GEMINI.id, reasoning_effort: 'high' })
+
+    list.data = [{ id: GEMINI.id, protocols: ['anthropic'] }]
+    await models.refresh()
+    expect(await models.route(GEMINI.id)).toBeUndefined()
+    expect(ctx.llm.listProviders()).toEqual([])
+  })
+
   it('serves a model added to the gateway later, and drops one it no longer lists', async () => {
     const list: { data: unknown[] } = { data: [FLASH] }
     const gate = await gateway(list)

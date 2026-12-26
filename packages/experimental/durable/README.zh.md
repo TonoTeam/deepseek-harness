@@ -46,6 +46,8 @@ DSH_DURABLE_ROLE=worker node --import tsx/esm apps/cli/src/bin.ts --profile sdk-
 
 用 `DSH_DURABLE_TEST_DATABASE_URL=… node packages/experimental/durable/tests/acceptance.mjs` 在测试数据库中运行多进程验收。测试会创建并删除自己的 schema，通过 DSH profile 连接脚本模型。
 
+配置 `TONO_AGENT_MODEL_GATEWAY_URL` 后，TonoAgent Worker 读取 `/v1/models`。凭据取自 `TONO_AGENT_MODEL_GATEWAY_KEY_ENV` 指定的环境变量，默认为 `DEEPSEEK_API_KEY`。仅支持 OpenAI 协议的模型通过 pi-ai 调用，支持 Anthropic Messages 的模型沿用 Worker 的提供方。若网关列出了 `gemini-4-hydrogen` 却未声明协议，Worker 使用 Chat Completions，上下文窗口为 1,048,576 个 token，最多输出 65,536 个 token，支持 `low`、`high` 和 `max` 三档推理强度。网关明确声明的协议优先。
+
 ### 对照文件任务压测
 
 [对照脚本](tests/benchmark/load.py) 通过一个共享 Worker 和每账号一个 `sandbox-code` CubeSandbox，执行 10 或 100 个合成对账任务。脚本沿用 Pi 压测种子，并验证 JSON 汇总、CSV 行内容和账号隔离。在压测主机用独立 PostgreSQL 容器和压测 profile 运行。文件工具仅在分配给该账号的沙箱中执行。工具可能在中断前已写入文件，因此这些任务只执行一次。

@@ -238,6 +238,12 @@ export class GatewayModels {
       throw new Error(`the gateway answered ${response.status}`)
     }
     const models = parseModels(await response.json())
+    // The dev gateway currently lists ids only. Use the published Recap profile only for this listed model.
+    const hydrogen = models.get('gemini-4-hydrogen')
+    if (hydrogen && hydrogen.protocols.length === 0) {
+      models.set(hydrogen.id, { ...hydrogen, protocols: ['openai'], contextWindow: 1048576, maxTokens: 65536,
+        efforts: { low: 'low', high: 'high', max: 'max' } })
+    }
     if (this.stop.signal.aborted) return
     this.publish(models)
     this.models = models
