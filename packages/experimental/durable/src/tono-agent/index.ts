@@ -6,18 +6,25 @@
  * web-deepseek-api, every search and fetch) as `x-deepseek-harness-tono-account` / `-device`, so the model gateway
  * (TonoGate) bills each request to its user. Turn it on only when DEEPSEEK_BASE_URL points at TonoGate: the gateway
  * strips these headers, a provider reached directly would receive them.
+ *
+ * TONO_AGENT_MODEL_GATEWAY_URL (TonoGate's origin) lets runs use every model the gateway lists: the worker reads
+ * `/v1/models` and calls a model that is not served over Anthropic Messages through the gateway's OpenAI API. The
+ * key is the variable TONO_AGENT_MODEL_GATEWAY_KEY_ENV names, by default DEEPSEEK_API_KEY. Unset, every run uses
+ * the worker's own provider.
  * @module
  */
 import type { Context } from '@deepseek-ai/cordis'
 import type {} from '@deepseek-ai/dsh-agent-loop'
 import { ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import type {} from '@deepseek-ai/dsh-llm-pi-ai'
 import { z } from 'zod'
 import { WorkerClient } from './client.ts'
+import { GATEWAY_PROVIDER, GatewayModels } from './models.ts'
 import { ServerPersistence } from './persistence.ts'
-import { TonoWorker } from './worker.ts'
+import { runOf, TonoWorker } from './worker.ts'
 
 export const name = 'tono-agent-worker'
-export const inject = ['agentLoop', 'agents', 'attachments', 'sessions', 'tools']
+export const inject = ['agentLoop', 'agents', 'attachments', 'piAiProviders', 'sessions', 'tools']
 
 const settings = z.object({
   TONO_AGENT_URL: z.string().url(),
@@ -28,6 +35,8 @@ const settings = z.object({
   TONO_AGENT_MODEL: z.string().default('deepseek-flash'),
   TONO_AGENT_REASONING_EFFORT: z.string().optional(),
   TONO_AGENT_ATTRIBUTION_HEADERS: z.enum(['0', '1', 'false', 'true']).default('0'),
+  TONO_AGENT_MODEL_GATEWAY_URL: z.url().optional(),
+  TONO_AGENT_MODEL_GATEWAY_KEY_ENV: z.string().min(1).default('DEEPSEEK_API_KEY'),
   // Parking: a remote MCP call still running after PARK_AFTER_MS (0: never park) leaves its run waiting in memory
   // without a slot, for at most PARK_SECS; at most MAX_PARKED runs (default 4 per slot) wait so at once.
   TONO_AGENT_WORKER_PARK_AFTER_MS: z.coerce.number().int().min(0).max(60_000).default(2000),
@@ -44,9 +53,28 @@ interface HeaderRegistry {
   registerHeader(name: string, provider: { value(request: { readonly sessionId?: string }): string | undefined }): unknown
 }
 
+/** The gateway's model list, serving its OpenAI-protocol models as a pi-ai route for as long as this plugin runs. */
+function gatewayModels(ctx: Context, gateway: string, apiKeyEnv: string): GatewayModels {
+  const key = process.env[apiKeyEnv]
+  if (key === undefined || key === '') throw new Error(`TONO_AGENT_MODEL_GATEWAY_URL needs a key in ${apiKeyEnv}`)
+  const models = new GatewayModels({
+    url: gateway.replace(/\/$/, '').replace(/\/v1$/, ''),
+    apiKeyEnv,
+    key,
+    register: (provider, profile) => ctx.piAiProviders.register(provider, profile),
+    warn: (message, error) => { ctx.logger.warn(message, error) },
+  })
+  ctx.effect(() => () => { models.close() }, 'tono-agent gateway models')
+  return models
+}
+
 export async function apply(ctx: Context): Promise<void> {
   const config = settings.parse(process.env)
   const client = new WorkerClient(config.TONO_AGENT_URL.replace(/\/$/, ''), config.TONO_AGENT_WORKER_TOKEN)
+  const gateway = config.TONO_AGENT_MODEL_GATEWAY_URL
+  const models = gateway === undefined ? undefined : gatewayModels(ctx, gateway, config.TONO_AGENT_MODEL_GATEWAY_KEY_ENV)
+  // Before the first lease, so a run never starts without the list when the gateway is up.
+  await models?.start()
   const worker = new TonoWorker(ctx, client, new ServerPersistence(ctx, client), {
     workerId: config.TONO_AGENT_WORKER_ID,
     runtime: 'dsh',
@@ -59,8 +87,26 @@ export async function apply(ctx: Context): Promise<void> {
     maxParked: config.TONO_AGENT_WORKER_MAX_PARKED,
     maxLagMs: config.TONO_AGENT_WORKER_MAX_LAG_MS,
     maxMemory: config.TONO_AGENT_WORKER_MAX_MEMORY,
+    models,
   })
-  if (config.TONO_AGENT_ATTRIBUTION_HEADERS === '1' || config.TONO_AGENT_ATTRIBUTION_HEADERS === 'true') {
+  const attributed = config.TONO_AGENT_ATTRIBUTION_HEADERS === '1' || config.TONO_AGENT_ATTRIBUTION_HEADERS === 'true'
+  if (models !== undefined) {
+    // What the DeepSeek adapter sends the gateway by itself, in the gateway's own headers, which it never forwards.
+    ctx.on('llm-pi-ai/request-headers', (request, headers, next) => {
+      if (request.provider === GATEWAY_PROVIDER && request.sessionId !== undefined) {
+        const session = String(request.sessionId)
+        const run = runOf(session)
+        headers.set('x-tono-session', session)
+        if (run !== undefined) headers.set('x-tono-run', run)
+        if (request.purpose !== undefined) headers.set('x-tono-purpose', request.purpose)
+        const user = attributed ? worker.identity(session) : undefined
+        if (user !== undefined) headers.set('x-tono-account', user.account)
+        if (user?.device !== undefined) headers.set('x-tono-device', user.device)
+      }
+      return next()
+    })
+  }
+  if (attributed) {
     ctx.inject(['deepseekLlmApiExtensions'], (child) => {
       const headers = (child as unknown as { deepseekLlmApiExtensions: HeaderRegistry }).deepseekLlmApiExtensions
       headers.registerHeader('x-deepseek-harness-tono-account', { value: request => worker.identity(request.sessionId)?.account })
