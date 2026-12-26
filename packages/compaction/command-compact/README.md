@@ -33,7 +33,8 @@ Type `/compact` in a chat UI when the conversation has grown long and you want t
 |---|---|
 | `/compact` | Condense one useful balanced older span even below automatic pressure, then report the replaced history-item count and estimated tokens. |
 | `/compact` with no compactable history | `No compactable history yet.` — nothing changes. |
-| `/compact <anything>` | `Usage: /compact (no arguments)` — the command takes no arguments. |
+| `/compact 80000` | Keep at least the newest 80000 tokens verbatim, rounding up to whole messages and tool pairs. The default budget is zero. |
+| Other nonempty arguments | Only a non-negative safe integer in decimal digits is accepted. Invalid input returns `Usage: /compact [retain_tokens]`. |
 
 ### What you see
 
@@ -94,7 +95,7 @@ Every resolved invocation records the executor-owned log-only pair `command/run`
 
 | File | Role |
 |---|---|
-| [`src/index.ts`](src/index.ts) | Plugin entry: `/compact` registration, argument rejection, error-code mapping, lifecycle drain |
+| [`src/index.ts`](src/index.ts) | Plugin entry: `/compact` registration, argument validation, error-code mapping, lifecycle drain |
 
 </details>
 
@@ -138,7 +139,7 @@ Discovery and command bookkeeping do not affect the cache. The accepted surface 
 These limits define when the command is a poor fit; they are the current package constraints.
 
 - **Idle-only** — `/compact` reports that condensation is unavailable when a turn or already accepted waking prompt has right of way; the command itself is not queued.
-- **No range or policy arguments** — the argument-free form keeps behavior stable across command adapters. Explicit ranges remain the programmatic `compactRegion()` path.
+- Use the programmatic `compactRegion()` for explicit message ranges.
 - **Command adapters only** — surfaces without `ctx.commands` cannot invoke it and rely on automatic pressure compaction.
 
 <a id="dev-note"></a>
@@ -150,6 +151,5 @@ These limits define when the command is a poor fit; they are the current package
 This Dev Note is working context for maintainers and is explicitly non-authoritative; shipped behavior lives in the sections above, the package code, and the linked Agent Notes.
 
 - **Queued commands, undecided** — a `/compact` submitted while a turn has right of way reports `busy`; queuing the request instead of rejecting it remains an open direction.
-- **Range and policy arguments, undecided** — argument-free stability is deliberate; adding arguments would need a shared grammar across every command adapter.
 
 </details>

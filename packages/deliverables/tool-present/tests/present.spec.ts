@@ -51,7 +51,7 @@ async function agent(ctx: Context, cwd: string | undefined): Promise<Agent> {
 }
 
 
-async function setup() {
+async function setup(config: Partial<Present.Config> = {}) {
   const root = await mkdtemp(join(tmpdir(), 'dsh-present-minimal-'))
   cleanups.push(() => rm(root, { recursive: true, force: true }))
   const ctx = new Context()
@@ -63,7 +63,7 @@ async function setup() {
   await ctx.plugin(LocalFileSystem, { cwd: root })
   await ctx.plugin(SessionProjectionRegistry)
   ctx.sessionProjections.register(turnBoundaryProjectionDefinition)
-  const fiber = ctx.plugin(Present, { maxFiles: 2 })
+  const fiber = ctx.plugin(Present, { maxFiles: 2, workspaceOnly: true, ...config })
   await fiber
   const owner = await agent(ctx, root)
   owner.session.append('turn/start', { turn: 1 })
@@ -115,7 +115,7 @@ describe('present', () => {
 
   it('records once when ancestor and agent scopes both mount present', async () => {
     const { owner, root, execute } = await setup()
-    await owner.ctx.plugin(Present, { maxFiles: 2 })
+    await owner.ctx.plugin(Present, { maxFiles: 2, workspaceOnly: true })
     await writeFile(join(root, 'a'), 'a')
     expect((await execute([{ path: 'a' }])).isError).toBe(false)
     const deliveries = owner.session.snapshotEvents().filter(event => event.type === 'deliverables/presented')
@@ -145,13 +145,31 @@ describe('present', () => {
     expect(owner.session.snapshotEvents().some(event => event.type === 'deliverables/presented')).toBe(false)
   })
 
+  it('refuses files remote clients cannot read back', async () => {
+    const elsewhere = await mkdtemp(join(tmpdir(), 'dsh-present-outside-'))
+    cleanups.push(() => rm(elsewhere, { recursive: true, force: true }))
+    const file = join(elsewhere, 'README.md')
+    await writeFile(file, 'x')
 
+    const strict = await setup()
+    await writeFile(join(strict.root, 'a.md'), 'a')
+    // One bad file withholds the whole call, and the feedback names what to copy.
+    const refused = await strict.execute([{ path: './a.md' }, { path: file }])
+    expect(refused.isError).toBe(true)
+    expect(JSON.stringify(refused.content)).toContain(`Cannot present ${file}: outside the workspace`)
+    expect(strict.owner.session.snapshotEvents().some(event => event.type === 'deliverables/presented')).toBe(false)
+    await writeFile(join(strict.root, '10:30.md'), 'a')
+    expect(JSON.stringify((await strict.execute([{ path: '10:30.md' }])).content)).toContain('Rename each file')
+    // The workspace is the original project, not wherever the Session has moved to.
+    strict.owner.session.append('working-directory/change', { cwd: elsewhere })
+    expect((await strict.execute([{ path: file }])).isError).toBe(true)
+    expect((await strict.execute([{ path: join(strict.root, 'a.md') }])).isError).toBe(false)
+  })
 })
 
-
 it('validates deployment limits before registering the tool', () => {
-  for (const config of [{ maxFiles: 0 }, { maxFiles: 1.5 }, { maxFiles: Number.POSITIVE_INFINITY }]) {
-    expect(() => { Present.apply(new Context(), config) }).toThrow('positive integer maxFiles')
+  for (const maxFiles of [0, 1.5, Number.POSITIVE_INFINITY]) {
+    expect(() => { Present.apply(new Context(), { maxFiles, workspaceOnly: true }) }).toThrow('positive integer maxFiles')
   }
 })
 
@@ -168,8 +186,8 @@ it('requires an agent, an open turn, and a workspace', async () => {
 })
 
 
-it('declares readable files outside the Session directory using absolute and relative paths', async () => {
-  const { root, execute, owner } = await setup()
+it('declares readable files outside the Session directory without the workspace restriction, using absolute and relative paths', async () => {
+  const { root, execute, owner } = await setup({ workspaceOnly: false })
   const outside = await mkdtemp(join(tmpdir(), 'dsh-present-external-'))
   cleanups.push(() => rm(outside, { recursive: true, force: true }))
   const file = join(outside, 'report.txt')

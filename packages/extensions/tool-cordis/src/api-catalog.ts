@@ -685,9 +685,9 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the compaction result, or `null` if no compaction was needed.',
       },
       {
-        signature: 'abstract compactNow( agent: ManualCompactAgentContext, signal: AbortSignal, sourceCommandId?: CommandId, ): Promise<CompactionResult | null>',
+        signature: 'abstract compactNow( agent: ManualCompactAgentContext, signal: AbortSignal, sourceCommandId?: CommandId, options?: ManualCompactOptions, ): Promise<CompactionResult | null>',
         description: 'Explicitly compact useful history even below automatic pressure thresholds. Implementations synchronously start an idle task before any asynchronous work, select a useful range without writing on a no-op, then append a standalone `compaction/start` before summarization. That durable marker is the compaction lock until one `compaction/end` attempt. Later waking prompts remain accepted in FIFO order and start only after the optional durability checkpoint and idle-task settlement. Context injected while the summary runs may sit between the marker pair; only the selected span must remain stable.',
-        parameters: [{ name: 'agent', description: 'idle agent whose durable history should be compacted.' }, { name: 'signal', description: 'cancellation scoped to this compaction request.' }, { name: 'sourceCommandId', description: 'initiating command identity for a manual compaction.' }],
+        parameters: [{ name: 'agent', description: 'idle agent whose durable history should be compacted.' }, { name: 'signal', description: 'cancellation scoped to this compaction request.' }, { name: 'sourceCommandId', description: 'initiating command identity for a manual compaction.' }, { name: 'options', description: 'optional recent-history retention budget in non-negative safe integer tokens.' }],
         returns: 'the compaction result, or `null` when no safe useful range exists.',
         throws: ['{@link ManualCompactionError} for expected busy, agent-cancellation, changed-span, summarization/shrink, commit-stage, or persistence failures; an aborted request preserves its exact abort reason. Failed attempts remain visible in the log.'],
       },
@@ -2095,6 +2095,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         returns: 'the normalized selection installed for the Session, without waiting for default persistence.',
       },
       {
+        signature: '@Remote(\'selectModelForSession\') selectModelForSession(request: SessionScopedModelRequest): Promise<SessionScopedModelValue>',
+        description: 'Select this Session\'s model without saving it as the Host default.',
+        parameters: [{ name: 'request', description: 'Session identity, model, and optional request binding and limits.' }],
+        returns: 'the installed Session model and request ID when a binding was supplied.',
+      },
+      {
         signature: '@Remote async initializeDefaultModel(): Promise<void>',
         description: 'Select the first available account model after login when no provider API key is configured.',
         parameters: [],
@@ -2167,6 +2173,12 @@ export const SERVICE_API: readonly ServiceApiEntry[] = [
         description: 'Cancel one active Agent turn without dropping its pending inbox.',
         parameters: [{ name: 'request', description: 'Session whose active Agent turn is cancelled.' }],
         returns: 'acknowledgement that cancellation was requested.',
+      },
+      {
+        signature: '@Remote(\'head\') head(request: SessionHeadRequest): SessionHeadValue',
+        description: 'Read the current log cut of one resident Session without loading or promoting it.',
+        parameters: [{ name: 'request', description: 'exact Session identity.' }],
+        returns: 'attached instance identity and inclusive log cut, or resident false.',
       },
       {
         signature: '@Remote({ name: \'page\', resources: { session: addressedSession } }) page(request: SessionPageRequest, signal: AbortSignal): Promise<SessionPage>',
@@ -6034,6 +6046,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface ManualCompactAgentContext extends CompactionAgentContext {\n    runMaintenance<T>(task: (signal: AbortSignal) => Promise<T>): Promise<T>;\n}',
   },
   {
+    name: 'ManualCompactOptions',
+    declaration: 'export interface ManualCompactOptions {\n    readonly retainTokens?: number;\n}',
+  },
+  {
     name: 'MarketCompatibility',
     declaration: 'export type MarketCompatibility = {\n    readonly compatible: true;\n} | {\n    readonly compatible: false;\n    readonly runtimeVersion: string;\n    readonly requirements: Readonly<Record<string, string>>;\n    readonly exempted: boolean;\n};',
   },
@@ -6252,6 +6268,10 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'ModelReasoningEffort',
     declaration: 'export interface ModelReasoningEffort {\n    readonly id: string;\n    readonly name: string;\n    readonly description?: string;\n}',
+  },
+  {
+    name: 'ModelRequestContext',
+    declaration: 'export interface ModelRequestContext {\n    readonly requestId: string;\n    readonly signingKey: string;\n    readonly maxOutputTokens: number;\n    readonly contextWindowTokens: number;\n}',
   },
   {
     name: 'ModEvents',
@@ -7210,6 +7230,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
     declaration: 'export interface SessionHeader {\n    readonly version: typeof SESSION_FORMAT_VERSION;\n    readonly id: SessionId;\n    readonly createdAt: number;\n    readonly cwd?: string;\n    readonly parentSession?: SessionId;\n    readonly isSeeded: boolean;\n    readonly origin?: \'subagent\';\n    readonly delegationDepth?: number;\n    readonly agentPreset?: string;\n}',
   },
   {
+    name: 'SessionHeadRequest',
+    declaration: 'export interface SessionHeadRequest {\n    readonly address: {\n        readonly kind: \'session\';\n        readonly sessionId: SessionId;\n    };\n}',
+  },
+  {
+    name: 'SessionHeadValue',
+    declaration: 'export type SessionHeadValue = {\n    readonly resident: false;\n} | {\n    readonly resident: true;\n    readonly residentId: string;\n    readonly header: Pick<SessionWireHeader, \'version\' | \'id\' | \'createdAt\' | \'isSeeded\'>;\n    readonly throughSeq: number;\n};',
+  },
+  {
     name: 'SessionHistoryRecord',
     declaration: 'export type SessionHistoryRecord = SessionEventEntry;',
   },
@@ -7400,6 +7428,14 @@ export const TYPE_API: readonly TypeApiEntry[] = [
   {
     name: 'SessionResultRange',
     declaration: 'export interface SessionResultRange {\n    from?: number;\n    to?: number;\n}',
+  },
+  {
+    name: 'SessionScopedModelRequest',
+    declaration: 'export interface SessionScopedModelRequest extends SessionSelectModelRequest {\n    readonly requestContext?: ModelRequestContext;\n}',
+  },
+  {
+    name: 'SessionScopedModelValue',
+    declaration: 'export interface SessionScopedModelValue extends SessionSelectModelValue {\n    readonly requestId?: string;\n}',
   },
   {
     name: 'SessionSearchCursor',

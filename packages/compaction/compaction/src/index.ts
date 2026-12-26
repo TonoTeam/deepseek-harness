@@ -63,6 +63,12 @@ export class ManualCompactionError extends Error {
   }
 }
 
+/** Options for a single idle-session compaction. */
+export interface ManualCompactOptions {
+  /** Minimum recent token budget to keep verbatim, defaulting to zero. */
+  readonly retainTokens?: number
+}
+
 /** Minimal agent context compaction needs without depending on the agent package. */
 export interface CompactionAgentContext {
   session: Session
@@ -153,6 +159,7 @@ export abstract class CompactionEngine extends Service {
    * @param agent - idle agent whose durable history should be compacted.
    * @param signal - cancellation scoped to this compaction request.
    * @param sourceCommandId - initiating command identity for a manual compaction.
+   * @param options - optional recent-history retention budget in non-negative safe integer tokens.
    * @returns the compaction result, or `null` when no safe useful range exists.
    * @throws {@link ManualCompactionError} for expected busy, agent-cancellation,
    * changed-span, summarization/shrink, commit-stage, or persistence failures;
@@ -163,6 +170,7 @@ export abstract class CompactionEngine extends Service {
     agent: ManualCompactAgentContext,
     signal: AbortSignal,
     sourceCommandId?: CommandId,
+    options?: ManualCompactOptions,
   ): Promise<CompactionResult | null>
 
   /**

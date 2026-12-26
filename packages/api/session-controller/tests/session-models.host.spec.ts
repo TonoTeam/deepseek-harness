@@ -5,12 +5,13 @@
  * boundary for a running selection change.
  */
 
+import { generateKeyPairSync } from 'node:crypto'
 import { describe, expect, it, vi, onTestFinished } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
 import AgentRegistry, { agentEvents } from '@deepseek-ai/dsh-agent'
 import type { Agent } from '@deepseek-ai/dsh-agent'
 import AttachmentStore from '@deepseek-ai/dsh-attachment'
-import LlmRuntime, { LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import LlmRuntime, { LlmAdapter, ReasoningEffortId, modelRequestScope } from '@deepseek-ai/dsh-llm'
 import type {
   GenerateOptions, LlmCallConfig, LlmCallConfigAdapterDefaults, LlmModelInfo,
   LlmModelReasoningInfo, LlmProviderInfo, LlmResolvedModelInfo, StreamChunk,
@@ -615,6 +616,57 @@ describe('Web session model selection', () => {
     expect(new ApiSessionAgentController(ctx).selectionFor(agent).current)
       .toEqual({ provider: 'deepseek-official', model: 'deepseek-chat' })
     await ctx.fiber.dispose()
+  })
+
+  it('switches a Session back to an ordinary model without saving a Host default', async () => {
+    const { ctx, agent, sessionId } = await harness()
+    let status: Agent['status'] = 'idle'
+    Object.defineProperty(agent, 'status', { get: () => status })
+    const followup = vi.fn()
+    Object.assign(agent, { followup })
+    const saveDefaultModelSelection = vi.fn(async () => {})
+    const defaultModel = { provider: 'deepseek-official', model: 'deepseek-chat' }
+    const controller = createSessionTestController(ctx, {
+      defaultModelSelection: () => defaultModel, saveDefaultModelSelection, cwd: '/tmp',
+    })
+    const { privateKey } = generateKeyPairSync('ed25519')
+    const requestContext = {
+      requestId: 'run-test', signingKey: privateKey.export({ type: 'pkcs8', format: 'der' }).toString('base64'),
+      maxOutputTokens: 131072, contextWindowTokens: 1048576,
+    }
+    onTestFinished(async () => {
+      await ctx.fiber.dispose()
+    })
+
+    expect(await controller.selectModelForSession({
+      sessionId, provider: defaultModel.provider, model: 'deepseek-reasoner', requestContext,
+    })).toMatchObject({ requestId: 'run-test', selected: { model: 'deepseek-reasoner' } })
+    expect(modelRequestScope(sessionId)).toMatchObject({ requestId: 'run-test', maxOutputTokens: 131072 })
+    expect(currentSelection(ctx, sessionId)).toMatchObject({ model: 'deepseek-reasoner' })
+    expect(ctx.agentDefaultModel.currentSelection()).toEqual(defaultModel)
+    const remote = createSessionTestRemote(ctx, { defaultModelSelection: () => defaultModel, cwd: '/tmp' })
+    const first = promptRequest({
+      sessionId, mode: 'queue', content: [{ type: 'text', text: 'bound request' }],
+    })
+    expect(await remote.prompt({ ...first, requestId: requestContext.requestId as SessionRequestId }))
+      .toMatchObject({ ok: true })
+    expect(followup).toHaveBeenCalledOnce()
+
+    status = 'running'
+    const ordinary = { sessionId, ...defaultModel }
+    await expect(controller.selectModelForSession(ordinary)).rejects.toMatchObject({
+      code: 'session/model-unavailable',
+    })
+    expect(modelRequestScope(sessionId)).toMatchObject({ requestId: 'run-test' })
+
+    status = 'idle'
+    expect(await controller.selectModelForSession(ordinary)).toMatchObject({ selected: defaultModel })
+    expect(modelRequestScope(sessionId)).toBeUndefined()
+    expect(await remote.prompt(promptRequest({
+      sessionId, mode: 'queue', content: [{ type: 'text', text: 'ordinary request' }],
+    }))).toMatchObject({ ok: true })
+    expect(followup).toHaveBeenCalledTimes(2)
+    expect(saveDefaultModelSelection).not.toHaveBeenCalled()
   })
 
   it('accepts consecutive model switches while default persistence is blocked', async () => {

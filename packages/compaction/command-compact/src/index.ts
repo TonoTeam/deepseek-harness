@@ -11,7 +11,7 @@ import type { CommandInvocation, CommandResult } from '@deepseek-ai/dsh-commands
 export const name = 'command-compact'
 export const inject = ['commands', 'compaction']
 
-const USAGE = 'Usage: /compact (no arguments)'
+const USAGE = 'Usage: /compact [retain_tokens]'
 
 /** Fail loudly if a locally closed union gains an unhandled member. */
 /* v8 ignore start -- closed-union backstop is unreachable without violating the TypeScript contract */
@@ -55,16 +55,21 @@ function expectedFailure(error: ManualCompactionError): CommandResult {
   }
 }
 
-/** Execute one argument-free manual compaction request. */
+/** Execute one manual compaction request with optional recent-history retention. */
 async function executeCompact(
   ctx: Context,
   invocation: CommandInvocation,
 ): Promise<CommandResult> {
-  if (invocation.rawInput.trim().length > 0) {
+  const input = invocation.rawInput.trim()
+  const retainTokens = Number(input)
+  if (input !== '' && (!/^\d+$/.test(input) || !Number.isSafeInteger(retainTokens))) {
     return { kind: 'error', text: USAGE }
   }
   try {
-    const result = await ctx.compaction.compactNow(invocation.agent, invocation.signal, invocation.commandId)
+    const result = await ctx.compaction.compactNow(
+      invocation.agent, invocation.signal, invocation.commandId,
+      input === '' ? undefined : { retainTokens },
+    )
     if (result === null) return { kind: 'success', text: 'No compactable history yet.' }
     return {
       kind: 'success',

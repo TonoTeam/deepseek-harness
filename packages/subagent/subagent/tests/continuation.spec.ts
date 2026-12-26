@@ -16,7 +16,10 @@ import * as SubagentSpawn from '@deepseek-ai/dsh-subagent-spawn-in-process'
 import * as SubagentFork from '@deepseek-ai/dsh-subagent-fork-in-process'
 import * as SubagentControl from '@deepseek-ai/dsh-tool-subagent-control'
 import type { ContentBlock, GenerateOptions, MessageId, StreamChunk } from '@deepseek-ai/dsh-llm'
-import { ToolCallId, createUserMessage, LlmAdapter, ReasoningEffortId } from '@deepseek-ai/dsh-llm'
+import {
+  ToolCallId, createUserMessage, LlmAdapter, ReasoningEffortId,
+  clearModelRequestScope, modelRequestScope, setModelRequestScope,
+} from '@deepseek-ai/dsh-llm'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { MockAdapter, maxTokensResponse, textResponse, toolCallResponse } from '../../../core/agent-loop/tests/mock-adapter.ts'
 import SubagentRuntime, {
@@ -2178,6 +2181,58 @@ describe('continuable review regressions', () => {
       await expect(started.result).resolves.toMatchObject({ stopReason: 'completed' })
     } finally {
       await started.dispose()
+      await ctx.fiber.dispose()
+    }
+  })
+
+  it('keeps child continuation on the ordinary route after a parent uses a temporary model', async () => {
+    const releaseFirst = Promise.withResolvers<undefined>()
+    const adapter = new GatedAdapter([
+      { chunks: textResponse('parent answer') },
+      { chunks: textResponse('first'), gate: releaseFirst.promise },
+      { chunks: textResponse('ordinary answer') },
+      { chunks: textResponse('restored answer') },
+    ])
+    const { ctx, parent } = await setupWith(adapter)
+    setModelRequestScope(parent.id, {
+      provider: 'mock', model: 'bound-model', requestId: 'scope-test', signingKey: 'fixture',
+      maxOutputTokens: 4096, contextWindowTokens: 131072,
+    })
+    let lock: Awaited<ReturnType<typeof holdChildLock>> | undefined
+    let next: Promise<MessageId> | undefined
+    try {
+      parent.followup(createUserMessage({ content: message('bound parent prompt'), source: { kind: 'user' } }))
+      await parent.whenIdle()
+      expect(parent.session.requestHeader()?.config.model).toBe('bound-model')
+      parkParent(ctx, parent)
+      const started = await ctx.subagents.startActivation({ ...startSpec(parent), delivery: 'parent' })
+      await vi.waitFor(() => { expect(adapter.requests).toHaveLength(2) })
+      const child = ctx.agents.get(started.childId)!
+      expect(modelRequestScope(child.id)).toMatchObject({ model: 'bound-model' })
+      clearModelRequestScope(parent.id)
+      await expect(queuePrompt(ctx, parent, child.id, message('while running')))
+        .rejects.toMatchObject({ code: 'UNAUTHORIZED' })
+      expect(modelRequestScope(child.id)).toMatchObject({ requestId: 'scope-test' })
+
+      lock = await holdChildLock(ctx, child.id)
+      next = queuePrompt(ctx, parent, child.id, message('after idle'))
+      void next.catch(() => undefined)
+      releaseFirst.resolve(undefined)
+      await child.whenIdle()
+      expect(ctx.agents.get(child.id)).toBe(child)
+      lock.release()
+      await next
+      await waitNoActivation(ctx, child.id)
+      await queuePrompt(ctx, parent, child.id, message('after restore'))
+      await waitNoActivation(ctx, child.id)
+      expect(adapter.requests.map(request => request.model)).toEqual(['bound-model', 'bound-model', 'mock', 'mock'])
+      const loaded = await loadStoredSession(ctx.sessionPersistence, child.id)
+      expect(userTexts(loaded.events)).toEqual(['child task', 'after idle', 'after restore'])
+    } finally {
+      clearModelRequestScope(parent.id)
+      releaseFirst.resolve(undefined)
+      lock?.release()
+      await Promise.allSettled([lock?.held, next])
       await ctx.fiber.dispose()
     }
   })
