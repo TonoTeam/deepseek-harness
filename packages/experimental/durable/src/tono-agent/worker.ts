@@ -18,6 +18,7 @@ import {
 } from './client.ts'
 import { limitsSessions, sessionLimits } from './limits.ts'
 import { admit, LoadMonitor, overloaded, shouldCool, type LoadSample } from './load.ts'
+import { effortFor, GATEWAY_PROVIDER, type GatewayModel, type GatewayModels } from './models.ts'
 import type { ServerPersistence } from './persistence.ts'
 
 /** The content of one user message the worker sends. */
@@ -50,6 +51,23 @@ export interface TonoWorkerOptions {
    * suspended to give memory back.
    */
   readonly maxMemory?: number | undefined
+  /** The model gateway's list: which models run over its OpenAI API instead of the worker's provider. */
+  readonly models?: GatewayModels | undefined
+}
+
+/** The run and attempt a runtime session (`tono-<run>-<attempt>`) belongs to. */
+function sessionRun(sessionId: string | undefined): { run: string; attempt: string } | undefined {
+  const [, run, attempt] = /^tono-(.+)-(\d+)$/.exec(sessionId ?? '') ?? []
+  return run === undefined || attempt === undefined ? undefined : { run, attempt }
+}
+
+/**
+ * The run a runtime session belongs to.
+ * @param sessionId - id of the runtime session.
+ * @returns the run id, or undefined for a session no run opened.
+ */
+export function runOf(sessionId: string): string | undefined {
+  return sessionRun(sessionId)?.run
 }
 
 /** A call a parked run waits on. */
@@ -513,9 +531,9 @@ export class TonoWorker {
    * attempt runs here: what the model gateway bills the session's requests to.
    */
   identity(sessionId: string | undefined): { readonly account: string; readonly device?: string } | undefined {
-    const [, runId, attempt] = /^tono-(.+)-(\d+)$/.exec(sessionId ?? '') ?? []
-    const run = runId === undefined ? undefined : this.active.get(runId)
-    if (run === undefined || String(run.assignment.attempt) !== attempt) return undefined
+    const named = sessionRun(sessionId)
+    const run = named === undefined ? undefined : this.active.get(named.run)
+    if (run === undefined || String(run.assignment.attempt) !== named?.attempt) return undefined
     const { account, device } = run.assignment
     return device === undefined || device === null ? { account } : { account, device }
   }
@@ -528,6 +546,8 @@ export class TonoWorker {
     this.closing = true
     this.leasing.abort()
     this.wake()
+    // The model providers go away together with this worker: interrupt the runs before a call fails for that.
+    for (const run of this.active.values()) if (run.parked.size === 0) run.agent?.cancel({ kind: 'disposed' })
     const parked = [...this.active.values()].flatMap((run) => {
       const call = run.parked.keys().next().value
       return call === undefined ? [] : [this.goCold(run, call, 'the worker is stopping')]
@@ -764,16 +784,28 @@ export class TonoWorker {
       ? [...notes, ...context, { type: 'text', text: prompt(assignment) }, ...await this.admitImages(run)]
       : [{ type: 'text', text: start.continuation }]
     const sessionId = SessionId(`tono-${assignment.run_id}-${assignment.attempt}`)
-    // The agent's own effort wins over the worker's default.
-    const effort = assignment.snapshot.reasoning_effort === undefined
-      ? this.options.reasoningEffort
-      : ReasoningEffortId(assignment.snapshot.reasoning_effort)
     // A run that asked for a model goes through the server's relay, which puts the run's model in the body and signs
     // the call for this run; every other run uses the worker's own provider.
     const relay = relayed(assignment.snapshot)
+    const model = assignment.snapshot.model ?? this.options.model
+    let listed: GatewayModel | undefined
+    try {
+      // A model the gateway serves only over the OpenAI protocol takes the gateway's own route.
+      listed = relay ? undefined : await this.options.models?.route(assignment.snapshot.model)
+    } catch (error) {
+      this.ctx.logger.warn(`TonoAgent run ${assignment.run_id} names a model this worker cannot call.`, error)
+      const code = error instanceof HarnessError ? error.code : 'WORKER_ERROR'
+      return this.settle(run, { status: 'failed', text: null, error: code })
+    }
     const route = relay
       ? { provider: RELAY_PROVIDER, model: RELAY_MODEL }
-      : { provider: this.options.provider, model: assignment.snapshot.model ?? this.options.model }
+      : { provider: listed === undefined ? this.options.provider : GATEWAY_PROVIDER, model }
+    // The agent's own effort wins over the worker's default.
+    const chosen = assignment.snapshot.reasoning_effort
+    const wanted = listed === undefined
+      ? chosen ?? this.options.reasoningEffort
+      : effortFor(listed, chosen, this.options.reasoningEffort)
+    const effort = wanted === undefined ? undefined : ReasoningEffortId(wanted)
     const unbind = this.persistence.bind(sessionId, { runId: assignment.run_id, epoch: assignment.epoch, seed: start.base })
     const runSignal = new AbortController()
     const signal = AbortSignal.any([this.stop.signal, runSignal.signal])
@@ -802,6 +834,8 @@ export class TonoWorker {
       })
       try {
         run.agent = handle.agent
+        // The worker began to stop meanwhile: leave the run to another one.
+        if (this.leasing.signal.aborted) return
         if (run.cancelled) handle.agent.cancel({ kind: 'user' })
         // A fresh turn keeps the agent's image window; a resumed one already made that decision.
         const window = assignment.snapshot.image_history
@@ -814,6 +848,8 @@ export class TonoWorker {
           if (texts.length > 0) await this.turn(run, handle.agent, texts)
           if (run.lost || this.stop.signal.aborted) return
           const settled = await this.readOutcome(sessionId, start.events.length)
+          // Cut short by the worker stopping: the lease expires and another worker resumes the run.
+          if (this.closing && (settled === undefined || settled.status === 'failed')) return
           const result = settled ?? { status: 'failed' as const, text: null, error: 'INTERRUPTED' }
           // Input queued into the run while it worked becomes its next turns; the run is done after the last one.
           if (result.status === 'done' && !run.cancelled) {
@@ -839,7 +875,7 @@ export class TonoWorker {
         await handle.dispose()
       }
     } catch (error) {
-      if (run.lost || this.stop.signal.aborted) return
+      if (run.lost || this.closing) return
       const code = error instanceof HarnessError ? error.code : 'WORKER_ERROR'
       this.ctx.logger.warn(`TonoAgent run ${assignment.run_id} raised.`, error)
       await this.settle(run, { status: 'failed', text: null, error: code }, sessionId, seed.length)

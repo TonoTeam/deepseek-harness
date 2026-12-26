@@ -894,6 +894,19 @@ describe('mapStopReason / mapUsage', () => {
       .toEqual({ kind: 'stop' })
   })
 
+  it('lets a text answer stand when Gemini dropped a malformed function call, and nothing else', () => {
+    const text = { type: 'text', text: 'the answer' } as const
+    const call = { type: 'toolCall', id: 'c1', name: 'read', arguments: {} } as const
+    const ended = (content: AssistantMessage['content'], reason = 'malformed_function_call') =>
+      mapStopReason(assistant({ stopReason: 'error', errorMessage: `Provider finish_reason: ${reason}`, content })).kind
+    expect(ended([text])).toBe('stop')
+    expect(ended([text], 'MALFORMED_FUNCTION_CALL')).toBe('stop')
+    expect(ended([])).toBe('error')
+    expect(ended([{ type: 'text', text: ' ' }])).toBe('error')
+    expect(ended([text, call])).toBe('error')
+    expect(ended([text], 'content_filter')).toBe('error')
+  })
+
   it('defaults the error message when pi-ai omits it', () => {
     expect(mapStopReason(assistant({ stopReason: 'error' })))
       .toEqual({ kind: 'error', failure: { message: 'pi-ai stream error', code: 'PI_AI_ERROR' } })
