@@ -1,5 +1,6 @@
 /** Scoped tool that declares filesystem deliveries in their owning Session. */
 import type {} from '@deepseek-ai/dsh-working-directory'
+import { relative } from 'node:path'
 import type { Context } from '@deepseek-ai/cordis'
 import z from '@deepseek-ai/schemastery'
 import { FsError } from '@deepseek-ai/dsh-fs'
@@ -16,11 +17,17 @@ export const name = 'tool-present'
 export interface Config {
   /** Maximum number of files in one call. */
   maxFiles: number
+  /**
+   * Accept only files that remote clients can read back: inside the Session's original workspace, with a relative
+   * path free of `:` and `\\`.
+   */
+  workspaceOnly: boolean
 }
 
 /** Validated delivery limit. */
 export const Config: z<Config> = z.object({
   maxFiles: z.number().default(8),
+  workspaceOnly: z.boolean().default(true),
 })
 
 /** Services used by the scoped delivery tool. */
@@ -29,7 +36,7 @@ export const inject = ['tools', 'fs', 'sessionProjections', 'workingDirectory']
 /**
  * Register present with durable file references in its tool result.
  * @param ctx - agent-scoped services.
- * @param config - maximum files per call.
+ * @param config - per-call limit and workspace restriction.
  */
 export function apply(ctx: Context, config: Config): void {
   if (!Number.isSafeInteger(config.maxFiles) || config.maxFiles < 1) {
@@ -40,7 +47,8 @@ export function apply(ctx: Context, config: Config): void {
     name: 'present',
     description: 'Declare existing files as final deliverables for the user. '
       + 'Use it when the user needs a separate file, especially Office documents, spreadsheets, and slide decks; '
-      + 'prefer your final response when that suffices. The user opens the current files; their contents are not copied.',
+      + 'prefer your final response when that suffices. The user opens the current files; their contents are not copied.'
+      + (config.workspaceOnly ? ' Files must be inside the Session workspace; copy others there first.' : ''),
     parameters: {
       files: {
         type: 'array', required: true,
@@ -81,7 +89,13 @@ export function apply(ctx: Context, config: Config): void {
       if (args.files.length === 0 || args.files.length > config.maxFiles) throw new Error(`present accepts 1 to ${config.maxFiles} files`)
       const cwd = await ctx.workingDirectory.ensure(exec.agent, exec.signal)
       const options = { cwd, signal: exec.signal }
+      // The header keeps the original project after the working directory changes.
+      const workspace = config.workspaceOnly
+        ? await ctx.fs.resolve(exec.agent.session.header.cwd ?? cwd, { signal: exec.signal })
+        : undefined
       const files: PresentedFile[] = []
+      const outside: string[] = []
+      const renamed: string[] = []
       for (const file of args.files) {
         if (file.path.trim().length === 0) throw new Error('present requires a non-empty file path')
         const entry = await ctx.fs.lstat(file.path, { cwd }, exec.signal)
@@ -90,7 +104,18 @@ export function apply(ctx: Context, config: Config): void {
         const info = await ctx.fs.stat(target, exec.signal)
         if (info === undefined) throw new FsError(`Cannot present ${file.path}: file not found. Check the path, create the file if needed, and retry.`, 'FS_NOT_FOUND')
         if (info.type !== 'file') throw new Error(`Cannot present ${file.path}: not a regular file`)
+        if (workspace !== undefined) {
+          if (!ctx.fs.contains(workspace, target)) outside.push(file.path)
+          else if (/[\\:]/.test(relative(ctx.fs.processPath(workspace), ctx.fs.processPath(target)))) renamed.push(file.path)
+        }
         files.push({ ...file, path: ctx.fs.processPath(target) })
+      }
+      if (workspace !== undefined && outside.length > 0) {
+        throw new Error(`Cannot present ${outside.join(', ')}: outside the workspace ${ctx.fs.processPath(workspace)}, so the user cannot open it. `
+          + 'Nothing was presented. Copy each file into the workspace, then present the copies.')
+      }
+      if (renamed.length > 0) {
+        throw new Error(`Cannot present ${renamed.join(', ')}: the user cannot open paths containing ":" or "\\". Nothing was presented. Rename each file, then present it.`)
       }
       exec.signal.throwIfAborted()
       pending.set(exec, { session: exec.agent.session, turn: boundary.lastTurn, files })
