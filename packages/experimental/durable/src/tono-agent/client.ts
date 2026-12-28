@@ -146,6 +146,12 @@ export interface ToolStep {
   readonly output: unknown
 }
 
+/** Input sent into the run while it works. */
+export interface RunInput {
+  readonly id: string
+  readonly text: string
+}
+
 /** Thin JSON client; retries transport failures only for calls that are safe to repeat. */
 export class WorkerClient {
   constructor(private readonly base: string, private readonly token: string) {}
@@ -343,12 +349,14 @@ export class WorkerClient {
 
   /**
    * Take input sent into the run: steering input only, or (`all`, at the end of a turn) queued input too.
-   * Taken input is consumed on the server, so this is never retried.
+   * `held` are the ids of the run's inputs its Session holds: any other one taken before is returned again, by this
+   * attempt or an earlier one, so repeating the call loses nothing.
    */
-  takeInputs(runId: string, epoch: number, all: boolean): Promise<{ inputs: { id: string; text: string }[] }> {
-    return this.request('POST', `/internal/worker/v1/runs/${runId}/inputs/take`, { epoch, all })
+  takeInputs(runId: string, epoch: number, all: boolean, held: readonly string[]): Promise<{ inputs: RunInput[] }> {
+    return this.request('POST', `/internal/worker/v1/runs/${runId}/inputs/take`, { epoch, all, held }, { retry: true })
   }
 
+  /** Settle the run. `done` is refused (`inputs_pending`) while input waits for it that is not among `held`. */
   finish(
     runId: string,
     epoch: number,
@@ -356,10 +364,11 @@ export class WorkerClient {
     result: unknown,
     error: string | null,
     runtimeSession: string | null,
+    held: readonly string[],
     transcript?: readonly TranscriptItem[],
   ): Promise<unknown> {
     return this.request('POST', `/internal/worker/v1/runs/${runId}/finish`,
-      { epoch, status, result, error, runtime_session: runtimeSession, ...(transcript === undefined ? {} : { transcript }) },
+      { epoch, status, result, error, runtime_session: runtimeSession, held, ...(transcript === undefined ? {} : { transcript }) },
       { retry: true })
   }
 }

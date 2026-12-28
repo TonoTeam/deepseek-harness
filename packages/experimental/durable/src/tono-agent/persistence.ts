@@ -26,7 +26,7 @@ export class ServerPersistence extends SessionPersistence {
 
   constructor(ctx: Context, private readonly client: WorkerClient) {
     super(ctx)
-    ctx.on('session/event', (session, event) => { this.writers.get(session.id)?.pending.push(event) })
+    ctx.on('session/event', (session, event) => { this.writers.get(session.id)?.record(event) })
     ctx.on('session/flush', async (session) => { await this.writers.get(session.id)?.flush() })
     ctx.on('session/disposed', (session) => {
       void this.writers.get(session.id)?.close().catch((error: unknown) => {
@@ -44,6 +44,14 @@ export class ServerPersistence extends SessionPersistence {
   bind(id: SessionId, fence: Fence): () => void {
     this.fences.set(id, fence)
     return () => { this.fences.delete(id) }
+  }
+
+  /**
+   * The worker stops: its agents end by clearing their queues, which must not be stored, since another worker goes on
+   * with that input. Every open Session keeps what it recorded before, and records nothing more.
+   */
+  seal(): void {
+    for (const writer of this.writers.values()) writer.seal()
   }
 
   async create(header: SessionHeader, options?: SessionPersistenceCreateOptions): Promise<SessionHandle> {
@@ -118,7 +126,8 @@ export class ServerPersistence extends SessionPersistence {
 }
 
 class ServerHandle implements SessionHandle {
-  readonly pending: SessionEvent[] = []
+  private readonly pending: SessionEvent[] = []
+  private sealed = false
   private operations: Promise<unknown> = Promise.resolve()
   private closing: Promise<void> | undefined
 
@@ -151,6 +160,18 @@ class ServerHandle implements SessionHandle {
       options?.signal?.throwIfAborted()
       await this.drain()
     })
+  }
+
+  record(event: SessionEvent): void {
+    if (!this.sealed) this.pending.push(event)
+  }
+
+  seal(): void {
+    this.sealed = true
+    // An agent's own disposal may have cleared its queue a moment ago.
+    for (let last = this.pending.at(-1); last?.type === 'agent/inbox/spliced' && last.data.outcome === 'canceled'; last = this.pending.at(-1)) {
+      this.pending.pop()
+    }
   }
 
   close(): Promise<void> {

@@ -8,13 +8,13 @@ import type { Agent } from '@deepseek-ai/dsh-agent'
 import type { AttachmentStore, ImageAttachmentRef, ImageMediaType } from '@deepseek-ai/dsh-attachment'
 import type { ImageOffloadTarget } from '@deepseek-ai/dsh-compaction-image-offload/projection'
 import { HarnessError } from '@deepseek-ai/dsh-error'
-import { createUserMessage, ReasoningEffortId, type ImageBlock, type UserMessage } from '@deepseek-ai/dsh-llm'
+import { createUserMessage, freezeMessage, MessageId, ReasoningEffortId, type ImageBlock, type UserMessage } from '@deepseek-ai/dsh-llm'
 import { SessionId, TOOL_NOT_STARTED, TOOL_OUTCOME_UNKNOWN, interruptedTurnClosers, type Session, type SessionEvent, type SessionSeq } from '@deepseek-ai/dsh-session'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import {
   WorkerApiError, type Assignment, type GatewayTool, type JsonSchemaNode, type JsonSchemaObject, type SeedRef, type TranscriptItem,
   type ToolCallResult, type ToolDraft, type WorkerClient,
-  type Snapshot,
+  type RunInput, type Snapshot,
 } from './client.ts'
 import { limitsSessions, sessionLimits } from './limits.ts'
 import { admit, LoadMonitor, overloaded, shouldCool, type LoadSample } from './load.ts'
@@ -117,6 +117,8 @@ interface Active {
   cancelled: boolean
   /** Progress events sent to the server, in order; awaited before the run settles. */
   emits: Promise<void>
+  /** Ids of the inputs the run's Session holds; the server hands every other one it gave out once more. */
+  readonly held: Set<string>
   /** Tool names by call id, for the matching results. */
   readonly calls: Map<string, string>
   /** Gateway calls in flight. */
@@ -231,12 +233,16 @@ function parameterSpec(schema: JsonSchemaObject | JsonSchemaNode): ParameterSpec
   return spec
 }
 
-/** What a new attempt Session starts from: the conversation so far, or an interrupted attempt to resume. */
+/** What a new attempt Session starts from: the conversation so far, or an earlier attempt to go on from. */
 interface Start {
   readonly events: SessionEvent[]
   readonly base?: SeedRef | undefined
+  /** Set when the earlier attempt ended its last turn: that turn's outcome. */
+  readonly answered?: Outcome | undefined
   /** Set when resuming: the message that continues the interrupted turn instead of the run's input. */
   readonly continuation?: string | undefined
+  /** Set when resuming a turn cut off before its first step: the model never saw its message, which is queued again. */
+  readonly unread?: boolean | undefined
 }
 
 /** The pi-ai route (tests/tono-agent.overlay.yml) that reaches the server's model relay, and the one alias it serves.
@@ -544,6 +550,8 @@ export class TonoWorker {
    */
   async close(): Promise<void> {
     this.closing = true
+    // First of all: input a run took and has not started stays queued in its stored session, for the next worker.
+    this.persistence.seal()
     this.leasing.abort()
     this.wake()
     // The model providers go away together with this worker: interrupt the runs before a call fails for that.
@@ -585,7 +593,7 @@ export class TonoWorker {
         continue
       }
       for (const assignment of assignments) {
-        const state: Active = { assignment, lost: false, cancelled: false, emits: Promise.resolve(), calls: new Map(),
+        const state: Active = { assignment, lost: false, cancelled: false, emits: Promise.resolve(), held: new Set(), calls: new Map(),
           inflight: 0, parked: new Map() }
         this.active.set(assignment.run_id, state)
         const work = this.execute(state)
@@ -634,6 +642,9 @@ export class TonoWorker {
         for (const id of steering ?? []) {
           const run = this.active.get(id)
           if (run?.agent === undefined || run.cancelled || run.lost) continue
+          // Only while a turn runs (it has a draft): between turns `execute` takes this input with the queued one, and
+          // an idle agent would answer it in a turn nobody waits for.
+          if (!this.drafts.has(run.agent)) continue
           void this.steer(run, run.agent)
         }
       } catch (error) {
@@ -655,12 +666,26 @@ export class TonoWorker {
     })
   }
 
+  /**
+   * The messages of the inputs the run's Session does not hold yet, to be sent to its agent at once. A message has its
+   * input's id: that is how another attempt knows which inputs the stored Session holds.
+   */
+  private admit(run: Active, inputs: readonly RunInput[]): UserMessage[] {
+    return inputs.flatMap(({ id, text }) => {
+      if (run.held.has(id)) return []
+      run.held.add(id)
+      return [freezeMessage({ role: 'user', id: MessageId(id), content: [{ type: 'text', text }], source: { kind: 'user' } })]
+    })
+  }
+
   /** Hand steering input sent into the run to the model at its next step. */
   private async steer(run: Active, agent: Agent): Promise<void> {
     const { run_id: id, epoch } = run.assignment
     try {
-      const { inputs } = await this.client.takeInputs(id, epoch, false)
-      for (const input of inputs) agent.steer(createUserMessage({ content: [{ type: 'text', text: input.text }], source: { kind: 'user' } }))
+      const { inputs } = await this.client.takeInputs(id, epoch, false, [...run.held])
+      // Too late for the turn it was meant for: `execute` takes it again, for the next one.
+      if (!this.drafts.has(agent)) return
+      for (const message of this.admit(run, inputs)) agent.steer(message)
     } catch (error) {
       this.ctx.logger.warn(`TonoAgent run ${id}: taking steering input failed.`, error)
     }
@@ -687,13 +712,23 @@ export class TonoWorker {
    * closes a crashed log, and the next message tells the model the true outcome of every interrupted tool call
    * that the run's ledger knows, so a side effect that did happen is not repeated. The server only lets the run
    * get here when no side-effect call has an unknown outcome.
+   *
+   * An attempt that ended its last turn is returned with that turn's outcome instead (`answered`).
    */
   private async resumable(run: Active, skip: number): Promise<Start | undefined> {
     const { assignment } = run
     for (const id of [...assignment.previous_runtime_sessions].reverse()) {
       if (await this.client.statSession(id) === undefined) continue
       const events = (await this.client.readEvents(id, 0)).events.map(event => JSON.parse(event) as SessionEvent)
-      if (!events.slice(skip).some(event => event.type === 'turn/start')) continue
+      const own = events.slice(skip)
+      const start = own.findLastIndex(event => event.type === 'turn/start')
+      if (start < 0) continue
+      const last = own.slice(start)
+      // An outcome stands only while no later turn opened: input taken after it may have started one.
+      const answered = last.some(event => event.type === 'turn/end') ? outcome(own) : undefined
+      if (answered !== undefined) {
+        return { events, base: { session: id, count: events.length }, answered: { ...answered, session: id } }
+      }
       // Close the open turn the way DSH closes a crashed log, but give each closed call its ledger outcome when
       // there is one: an external tool's delivered result, or a gateway call that finished after the last flush.
       const closers: SessionEvent[] = []
@@ -715,7 +750,8 @@ export class TonoWorker {
         ? note
         : `${note}\n\nThe tool calls below were reported above as interrupted, but the task ledger recorded their real outcome:\n${facts.join('\n')}`
       this.ctx.logger.info(`TonoAgent run ${assignment.run_id} resumes attempt session ${id} at event ${events.length}.`)
-      return { events: [...events, ...closers], base: { session: id, count: events.length }, continuation }
+      const unread = !last.some(event => event.type === 'step/start')
+      return { events: [...events, ...closers], base: { session: id, count: events.length }, continuation, unread }
     }
     return undefined
   }
@@ -751,7 +787,7 @@ export class TonoWorker {
       }
     }
     await run.emits
-    await this.client.finish(id, epoch, result.status, body, result.error, result.session ?? null, items)
+    await this.client.finish(id, epoch, result.status, body, result.error, result.session ?? null, [...run.held], items)
   }
 
   private async execute(run: Active): Promise<void> {
@@ -759,12 +795,22 @@ export class TonoWorker {
     // The history session belongs to a done run, so it no longer changes: every attempt of this run starts
     // from the same seed, and only events after it belong to this run.
     const seed = await this.readHistory(assignment.history_session)
-    // A previous attempt may have committed its Turn before the lease was lost: deliver that result.
-    for (const id of [...assignment.previous_runtime_sessions].reverse()) {
-      const previous = await this.readOutcome(id, seed.length)
-      if (previous !== undefined) return this.settle(run, previous, id, seed.length)
+    const previous = await this.resumable(run, seed.length)
+    for (const event of previous?.events.slice(seed.length) ?? []) {
+      if (event.type === 'agent/inbox/spliced') for (const { id } of event.data.inserted) run.held.add(id)
     }
-    const start: Start = await this.resumable(run, seed.length) ?? {
+    // A previous attempt may have committed its Turn before the lease was lost: deliver that result.
+    if (previous?.answered !== undefined) {
+      try {
+        await this.settle(run, previous.answered, undefined, seed.length)
+        return
+      } catch (error) {
+        // Input came after that turn, or was taken and never stored: go on from its session, with it as the next turns.
+        if (!(error instanceof WorkerApiError && error.code === 'inputs_pending')) throw error
+        this.ctx.logger.info(`TonoAgent run ${assignment.run_id} goes on from its stored answer with queued input.`)
+      }
+    }
+    const start: Start = previous ?? {
       events: seed,
       base: assignment.history_session ? { session: assignment.history_session, count: seed.length } : undefined,
     }
@@ -780,9 +826,10 @@ export class TonoWorker {
     const context: UserContent = turnContext === undefined || lastTurnContext(start.events) === turnContext
       ? []
       : [{ type: 'text', text: turnContext }]
-    const first: UserContent = start.continuation === undefined
-      ? [...notes, ...context, { type: 'text', text: prompt(assignment) }, ...await this.admitImages(run)]
-      : [{ type: 'text', text: start.continuation }]
+    // One that goes on from a stored answer opens with the input it takes.
+    const opening: UserContent[] = previous === undefined
+      ? [[...notes, ...context, { type: 'text', text: prompt(assignment) }, ...await this.admitImages(run)]]
+      : previous.continuation === undefined ? [] : [[{ type: 'text', text: previous.continuation }]]
     const sessionId = SessionId(`tono-${assignment.run_id}-${assignment.attempt}`)
     // A run that asked for a model goes through the server's relay, which puts the run's model in the body and signs
     // the call for this run; every other run uses the worker's own provider.
@@ -839,32 +886,35 @@ export class TonoWorker {
         if (run.cancelled) handle.agent.cancel({ kind: 'user' })
         // A fresh turn keeps the agent's image window; a resumed one already made that decision.
         const window = assignment.snapshot.image_history
-        if (window !== undefined && start.continuation === undefined) {
+        if (window !== undefined && previous === undefined) {
           offloadBeyondWindow(handle.agent.session, window, assignment.input.images?.length ?? 0)
         }
+        // Input the earlier attempt took and had not started is still queued in its session. It comes after the message
+        // that continues the interrupted turn; an unread message is queued there too, and leaves nothing to continue.
+        const queued = previous === undefined ? [] : handle.agent.inbox.splice('next-turn', 0, Infinity, [])
         // The messages of the next turns; none after a finish was refused for pending input, which is taken next.
-        let texts: readonly UserContent[] = [first]
+        let messages: readonly UserMessage[] = previous?.unread === true && queued.length > 0
+          ? queued
+          : [...opening.map(content => createUserMessage({ content, source: { kind: 'user' } })), ...queued]
         for (;;) {
-          if (texts.length > 0) await this.turn(run, handle.agent, texts)
-          if (run.lost || this.stop.signal.aborted) return
-          const settled = await this.readOutcome(sessionId, start.events.length)
-          // Cut short by the worker stopping: the lease expires and another worker resumes the run.
-          if (this.closing && (settled === undefined || settled.status === 'failed')) return
+          if (messages.length > 0) await this.turn(run, handle.agent, messages)
+          // A stopping worker stores nothing more, so what is stored may not be the turn's outcome.
+          if (run.lost || this.closing) return
+          // From the run's first event: before its next turn, an answered attempt's outcome is the inherited one.
+          const settled = await this.readOutcome(sessionId, seed.length)
           const result = settled ?? { status: 'failed' as const, text: null, error: 'INTERRUPTED' }
           // Input queued into the run while it worked becomes its next turns; the run is done after the last one.
           if (result.status === 'done' && !run.cancelled) {
-            const { inputs } = await this.client.takeInputs(assignment.run_id, assignment.epoch, true)
-            if (inputs.length > 0) {
-              texts = inputs.map(input => [{ type: 'text', text: input.text }])
-              continue
-            }
+            const { inputs } = await this.client.takeInputs(assignment.run_id, assignment.epoch, true, [...run.held])
+            messages = this.admit(run, inputs)
+            if (messages.length > 0) continue
           }
           try {
             await this.settle(run, result, sessionId, seed.length)
           } catch (error) {
             // Input arrived between the take and the finish: run it too.
             if (error instanceof WorkerApiError && error.code === 'inputs_pending') {
-              texts = []
+              messages = []
               continue
             }
             throw error
@@ -1170,7 +1220,7 @@ export class TonoWorker {
     }
   }
 
-  private async turn(run: Active, agent: Agent, texts: readonly UserContent[]): Promise<void> {
+  private async turn(run: Active, agent: Agent, messages: readonly UserMessage[]): Promise<void> {
     const { assignment } = run
     const streaming = new Set(assignment.snapshot.gateway_tools.flatMap(tool => tool.stream_arguments === true ? [tool.name] : []))
     const draft: Draft = { text: '', reasoning: '', streaming, calls: new Map() }
@@ -1205,8 +1255,10 @@ export class TonoWorker {
       }
     })()
     try {
-      for (const content of texts) agent.followup(createUserMessage({ content, source: { kind: 'user' } }))
+      for (const message of messages) agent.followup(message)
       await agent.whenIdle()
+      // From here on steering input is too late for this turn.
+      this.drafts.delete(agent)
       await this.ctx.sessions.flush(agent.session)
     } finally {
       watching.abort()
